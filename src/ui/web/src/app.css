@@ -1,0 +1,141 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b0f17;
+  --surface: #121826;
+  --surface-2: #1a2234;
+  --border: #263147;
+  --text: #e6edf7;
+  --muted: #8b9bb4;
+  --accent: #60a5fa;
+  --green: #34d399;
+  --amber: #fbbf24;
+  --red: #f87171;
+  --radius: 10px;
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --series-input: #3b82f6;
+  --series-cache: #22d3ee;
+  --series-output: #f59e0b;
+  --series-reasoning: #fb7185;
+  --axis-left: #60a5fa;
+  --axis-right: #fbbf24;
+  --chart-grid: rgba(139, 155, 180, 0.14);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f5f7fa;
+  --surface: #ffffff;
+  --surface-2: #edf2f7;
+  --border: #d8e0e8;
+  --text: #18202c;
+  --muted: #5b6778;
+  --accent: #2563eb;
+  --green: #059669;
+  --amber: #d97706;
+  --red: #dc2626;
+  --radius: 10px;
+  --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --series-input: #1d4ed8;
+  --series-cache: #0891b2;
+  --series-output: #d97706;
+  --series-reasoning: #e11d48;
+  --axis-left: #1d4ed8;
+  --axis-right: #b45309;
+  --chart-grid: rgba(24, 32, 44, 0.08);
+}
+
+[data-theme="terminal"] {
+  color-scheme: dark;
+  --bg: #050a05;
+  --surface: #0a120a;
+  --surface-2: #112111;
+  --border: #1e3b22;
+  --text: #c8facc;
+  --muted: #5f9a67;
+  --accent: #4ade80;
+  --green: #4ade80;
+  --amber: #facc15;
+  --red: #fb7185;
+  --radius: 2px;
+  --font-ui: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --series-input: #4ade80;
+  --series-cache: #22d3ee;
+  --series-output: #facc15;
+  --series-reasoning: #f472b6;
+  --axis-left: #4ade80;
+  --axis-right: #facc15;
+  --chart-grid: rgba(74, 222, 128, 0.14);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-ui);
+  background: var(--bg);
+  color: var(--text);
+  min-height: 100vh;
+}
+
+.ti-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.ti-control {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: calc(var(--radius) * 0.6);
+}
+
+.ti-control:focus {
+  outline: 1px solid var(--accent);
+  outline-offset: 0;
+}
+
+.ti-tab {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: calc(var(--radius) * 0.5);
+  transition: background-color 120ms, color 120ms, border-color 120ms;
+}
+
+.ti-tab:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+
+.ti-tab.active {
+  color: var(--text);
+  background: var(--surface-2);
+  border-color: var(--accent);
+}
+
+[data-theme="terminal"] .ti-title::before {
+  content: "> ";
+  color: var(--accent);
+}
+
+.font-mono-num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.scroll-box {
+  max-height: 300px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) var(--bg);
+}

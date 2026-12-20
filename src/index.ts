@@ -1,0 +1,77 @@
+import path from 'node:path';
+import { loadConfig, type ProxyConfig } from './config.js';
+import { HeimdallDB } from './db/sqlite.js';
+import {
+  createDefaultRegistry,
+  type TokenNormalizerRegistry,
+  type TrackedEvent,
+} from './parsers/index.js';
+import { startProxyServer, type ProxyServerInstance } from './proxy/server.js';
+import { startUiServer, type UiServerInstance } from './ui/server.js';
+
+export interface ProxyRuntime {
+  config: ProxyConfig;
+  db: HeimdallDB;
+  registry: TokenNormalizerRegistry;
+  proxy: ProxyServerInstance;
+  ui: UiServerInstance;
+  close: () => Promise<void>;
+}
+
+export async function startHeimdall(
+  overrides: Partial<ProxyConfig> = {},
+  registry: TokenNormalizerRegistry = createDefaultRegistry(),
+): Promise<ProxyRuntime> {
+  const config = loadConfig(overrides);
+  const dbPath = path.join(config.dataDir, 'proxy.db');
+  const db = new HeimdallDB(dbPath, false, {
+    cdcThresholdBytes: config.cdcThresholdBytes,
+    responseCdcThresholdBytes: config.responseCdcThresholdBytes,
+  });
+  const ui = await startUiServer(config, db);
+
+  const proxy = await startProxyServer(config, (exchange) => {
+    try {
+      const event: TrackedEvent = registry.normalize(exchange);
+      const bodies = config.captureBodies
+        ? {
+            requestBody: exchange.requestBody,
+            responseBody: exchange.responseBody,
+            requestTruncated: exchange.requestTruncated,
+            responseTruncated: exchange.responseTruncated,
+          }
+        : undefined;
+      db.insertEvent(event, bodies);
+      ui.emitEvent(event);
+      if (config.verbose) {
+        console.log(
+          `[TRACK]  ${event.provider} ${event.model ?? '(unknown)'} status=${event.status_code} in=${event.input_tokens ?? '-'} out=${event.output_tokens ?? '-'}`,
+        );
+      }
+    } catch {
+      // Fail-open: never allow tracking/DB errors to interfere with proxied traffic
+    }
+  });
+
+  return {
+    config,
+    db,
+    registry,
+    proxy,
+    ui,
+    close: async () => {
+      await proxy.close();
+      await ui.close();
+      db.close();
+    },
+  };
+}
+
+export * from './config.js';
+export * from './db/sqlite.js';
+export * from './parsers/index.js';
+export * from './proxy/server.js';
+export * from './proxy/connect.js';
+export * from './proxy/forward.js';
+export * from './tls/ca.js';
+export * from './ui/server.js';

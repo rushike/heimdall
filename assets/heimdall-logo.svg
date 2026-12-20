@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Heimdall Logo">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a" />
+      <stop offset="100%" stop-color="#020617" />
+    </linearGradient>
+    <linearGradient id="bifrost" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3b82f6" />
+      <stop offset="35%" stop-color="#22d3ee" />
+      <stop offset="70%" stop-color="#f59e0b" />
+      <stop offset="100%" stop-color="#fb7185" />
+    </linearGradient>
+    <linearGradient id="crest" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#fde68a" />
+      <stop offset="100%" stop-color="#f59e0b" />
+    </linearGradient>
+    <radialGradient id="iris" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="45%" stop-color="#22d3ee" />
+      <stop offset="100%" stop-color="#1d4ed8" />
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Outer dark badge -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)" stroke="#1e293b" stroke-width="3" />
+
+  <!-- Subtle Bifrost bridge arc below -->
+  <g filter="url(#glow)">
+    <path d="M 38 188 Q 128 136 218 188" fill="none" stroke="url(#bifrost)" stroke-width="6" stroke-linecap="round" opacity="0.95" />
+    <path d="M 52 200 Q 128 156 204 200" fill="none" stroke="url(#bifrost)" stroke-width="3.5" stroke-linecap="round" opacity="0.65" />
+    <path d="M 68 211 Q 128 176 188 211" fill="none" stroke="url(#bifrost)" stroke-width="2" stroke-linecap="round" opacity="0.35" />
+  </g>
+
+  <!-- Stylized winged watchman helmet / shield crest -->
+  <path
+    d="M 128 42 L 146 66 L 184 54 L 166 92 C 166 92 178 106 182 118 L 128 138 L 74 118 C 78 106 90 92 90 92 L 72 54 L 110 66 Z"
+    fill="none"
+    stroke="url(#crest)"
+    stroke-width="6"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+  />
+
+  <!-- Center vertical visor line -->
+  <path d="M 128 42 L 128 84" stroke="url(#crest)" stroke-width="4" stroke-linecap="round" opacity="0.7" />
+
+  <!-- All-seeing watchman eye -->
+  <path
+    d="M 66 116 Q 128 72 190 116 Q 128 160 66 116 Z"
+    fill="#020617"
+    stroke="url(#bifrost)"
+    stroke-width="5"
+    stroke-linejoin="round"
+  />
+  <circle cx="128" cy="116" r="20" fill="url(#iris)" filter="url(#glow)" />
+  <circle cx="128" cy="116" r="9" fill="#020617" />
+  <circle cx="134" cy="110" r="3.5" fill="#f8fafc" opacity="0.9" />
+</svg>
