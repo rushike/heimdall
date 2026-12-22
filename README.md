@@ -8,6 +8,18 @@
   Universal, fail-open HTTP/MITM telemetry proxy and SQLite dashboard for tracking LLM token usage, cache hits, latency/TTFT, and prompt metadata across providers (OpenAI, Anthropic, Gemini).
 </p>
 
+## How It Looks
+
+### Dashboard Overview
+KPI cards, dual-axis token timeline (Input / Cache Read vs Output / Reasoning), and breakdowns by model, client, tag, and conversation:
+
+![Heimdall Dashboard Overview](assets/dashboard-overview.png)
+
+### Recent Requests
+Live filterable request log showing client, provider, model, mode, status, token counts, context messages, TTFT, and latency:
+
+![Heimdall Recent Requests](assets/recent-requests.png)
+
 ## Build & Test
 
 Run standalone from the repository root (builds both backend `tsc` and the Svelte 5 + Tailwind v4 + tree-shaken Chart.js dashboard via Vite into `dist/ui/public/`):
