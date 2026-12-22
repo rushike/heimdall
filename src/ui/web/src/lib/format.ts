@@ -71,12 +71,9 @@ export function formatSecLabel(sec: number): string {
   return `${sec}s`;
 }
 
-export function fmtBucketLabel(ts: number, bucketMs: number, spanMs = 0): string {
+export function fmtTimelineTick(ts: number, spanMs = 0): string {
   const d = new Date(ts);
-  if (bucketMs >= 86_400_000) {
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-  }
-  if (bucketMs >= 3_600_000 || spanMs > 86_400_000) {
+  if (spanMs > 86_400_000) {
     const day = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
     const time = d.toLocaleTimeString(undefined, {
       hour: '2-digit',
@@ -85,7 +82,7 @@ export function fmtBucketLabel(ts: number, bucketMs: number, spanMs = 0): string
     });
     return `${day} ${time}`;
   }
-  if (bucketMs < 60_000) {
+  if (spanMs < 3_600_000) {
     return d.toLocaleTimeString(undefined, {
       hour: '2-digit',
       minute: '2-digit',
@@ -100,24 +97,18 @@ export function fmtBucketLabel(ts: number, bucketMs: number, spanMs = 0): string
   });
 }
 
-export function fmtBucketTooltipTitle(ts: number, bucketMs: number): string {
+export function fmtTimestampTooltipTitle(ts: number): string {
   const d = new Date(ts);
-  if (bucketMs >= 86_400_000) {
-    return d.toLocaleDateString(undefined, {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    });
-  }
-  return d.toLocaleString(undefined, {
+  const dateTime = d.toLocaleString(undefined, {
     weekday: 'short',
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    second: '2-digit',
     hour12: false,
   });
+  return `${dateTime}.${String(d.getMilliseconds()).padStart(3, '0')}`;
 }
 
 export function shortId(val: string): string {

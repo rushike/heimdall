@@ -58,20 +58,6 @@ function parseSinceMs(url: URL): number {
   return 0;
 }
 
-function parseBucketMs(url: URL): number | undefined {
-  const bucketSecParam = url.searchParams.get('bucketSec');
-  if (bucketSecParam !== null && bucketSecParam !== '' && bucketSecParam !== 'auto') {
-    const sec = Number(bucketSecParam);
-    if (Number.isFinite(sec) && sec >= 1) return Math.floor(sec * 1000);
-  }
-  const bucketMsParam = url.searchParams.get('bucketMs');
-  if (bucketMsParam !== null && bucketMsParam !== '' && bucketMsParam !== 'auto') {
-    const ms = Number(bucketMsParam);
-    if (Number.isFinite(ms) && ms >= 1000) return Math.floor(ms);
-  }
-  return undefined;
-}
-
 function tryServeStatic(
   publicDir: string,
   pathname: string,
@@ -149,10 +135,9 @@ export async function startUiServer(
 
     if (url.pathname === '/api/timeseries') {
       const sinceMs = parseSinceMs(url);
-      const bucketMs = parseBucketMs(url);
       const model = url.searchParams.get('model') || undefined;
       const client = url.searchParams.get('client') || undefined;
-      sendJson(res, 200, db.getTimeSeries({ sinceMs, bucketMs, model, client }));
+      sendJson(res, 200, db.getTimeline({ sinceMs, model, client }));
       return;
     }
 

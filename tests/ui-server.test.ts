@@ -11,10 +11,10 @@ describe('UI server', () => {
     const baseUrl = `http://127.0.0.1:${ui.port}`;
 
     try {
-      const tsRes = await fetch(`${baseUrl}/api/timeseries?sinceSec=3600&bucketSec=60`);
+      const tsRes = await fetch(`${baseUrl}/api/timeseries?sinceSec=3600`);
       expect(tsRes.status).toBe(200);
-      const tsBody = (await tsRes.json()) as { sinceMs: number; bucketMs: number; points: unknown[] };
-      expect(tsBody.bucketMs).toBe(60_000);
+      const tsBody = (await tsRes.json()) as { sinceMs: number; points: unknown[] };
+      expect(tsBody).not.toHaveProperty('bucketMs');
       expect(Array.isArray(tsBody.points)).toBe(true);
 
       const travRes = await fetch(`${baseUrl}/%2e%2e/package.json`);

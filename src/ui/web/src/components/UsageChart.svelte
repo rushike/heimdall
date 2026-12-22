@@ -7,23 +7,23 @@
   } from '../lib/chart';
   import {
     fmt,
-    fmtBucketLabel,
-    fmtBucketTooltipTitle,
     fmtCompact,
+    fmtTimelineTick,
+    fmtTimestampTooltipTitle,
   } from '../lib/format';
   import type {
     ChartMode,
     SeriesKey,
     SummaryRow,
     ThemeMode,
-    TimeSeriesResponse,
+    TimelineResponse,
   } from '../lib/types';
 
   interface Props {
     theme: ThemeMode;
     mode: ChartMode;
     visibleSeries: Record<SeriesKey, boolean>;
-    timeseries: TimeSeriesResponse | null;
+    timeseries: TimelineResponse | null;
     byModel: SummaryRow[];
     byClient: SummaryRow[];
     drillFilter: { model?: string; client?: string };
@@ -46,30 +46,247 @@
   }: Props = $props();
 
   let canvasEl = $state<HTMLCanvasElement | null>(null);
+  let chartWrapEl = $state<HTMLDivElement | null>(null);
   let chart: Chart | null = null;
   let chartType: 'line' | 'bar' | null = null;
 
+  interface RangeSelection {
+    startTs: number;
+    endTs: number;
+  }
+
+  let selection = $state<RangeSelection | null>(null);
+  let dragStartPx = $state<number | null>(null);
+  let dragStartTs = $state<number | null>(null);
+  let isDragging = $state(false);
+  let hoverPos = $state<{ x: number; y: number } | null>(null);
+  let hoverInSelection = $state(false);
+
+  const validTimelinePoints = $derived(
+    (timeseries?.points ?? []).filter(
+      (p) =>
+        p.input_tokens !== null ||
+        p.output_tokens !== null ||
+        p.cache_read_tokens !== null ||
+        p.reasoning_tokens !== null,
+    ),
+  );
+
   const isEmpty = $derived(
     mode === 'timeline'
-      ? !timeseries || timeseries.points.length === 0
+      ? validTimelinePoints.length === 0
       : mode === 'model'
         ? byModel.length === 0
         : byClient.length === 0,
   );
 
+  const selectionStats = $derived.by(() => {
+    if (!selection || mode !== 'timeline') return null;
+    const { startTs, endTs } = selection;
+    let requests = 0;
+    let input = 0;
+    let cache = 0;
+    let output = 0;
+    let reasoning = 0;
+    for (const p of validTimelinePoints) {
+      if (p.timestamp < startTs || p.timestamp > endTs) continue;
+      requests += 1;
+      if (p.input_tokens !== null) input += p.input_tokens;
+      if (p.cache_read_tokens !== null) cache += p.cache_read_tokens;
+      if (p.output_tokens !== null) output += p.output_tokens;
+      if (p.reasoning_tokens !== null) reasoning += p.reasoning_tokens;
+    }
+    const total = input + output + reasoning;
+    return { startTs, endTs, requests, input, cache, output, reasoning, total };
+  });
+
+  const tipCoords = $derived.by(() => {
+    if (!hoverPos) return { left: 8, top: 8 };
+    const maxLeft = (chartWrapEl?.clientWidth ?? 600) - 248;
+    return {
+      left: Math.max(8, Math.min(hoverPos.x + 14, maxLeft)),
+      top: Math.max(8, Math.min(hoverPos.y - 12, 120)),
+    };
+  });
+
+  function clearSelection() {
+    selection = null;
+    isDragging = false;
+    dragStartPx = null;
+    dragStartTs = null;
+    hoverInSelection = false;
+    hoverPos = null;
+    chart?.draw();
+  }
+
+  function getCanvasX(evt: PointerEvent): number | null {
+    if (!canvasEl) return null;
+    const rect = canvasEl.getBoundingClientRect();
+    return evt.clientX - rect.left;
+  }
+
+  function getCanvasPos(evt: PointerEvent): { x: number; y: number } | null {
+    if (!canvasEl) return null;
+    const rect = canvasEl.getBoundingClientRect();
+    return { x: evt.clientX - rect.left, y: evt.clientY - rect.top };
+  }
+
+  function isInsideChartArea(x: number, y: number): boolean {
+    const area = chart?.chartArea;
+    if (!area) return false;
+    return x >= area.left && x <= area.right && y >= area.top && y <= area.bottom;
+  }
+
+  function getSelectionPixelBounds(): { left: number; right: number } | null {
+    if (!selection || !chart?.scales?.x || !chart.chartArea) return null;
+    const xScale = chart.scales.x;
+    const area = chart.chartArea;
+    const p1 = xScale.getPixelForValue(selection.startTs);
+    const p2 = xScale.getPixelForValue(selection.endTs);
+    const left = Math.max(area.left, Math.min(p1, p2));
+    const right = Math.min(area.right, Math.max(p1, p2));
+    if (right <= left) return null;
+    return { left, right };
+  }
+
+  function handlePointerDown(evt: PointerEvent) {
+    if (mode !== 'timeline' || evt.button !== 0 || !chart?.scales?.x) return;
+    const pos = getCanvasPos(evt);
+    if (!pos || !isInsideChartArea(pos.x, pos.y)) return;
+    const ts = chart.scales.x.getValueForPixel(pos.x);
+    if (ts === undefined || !Number.isFinite(ts)) return;
+    dragStartPx = pos.x;
+    dragStartTs = ts;
+    isDragging = false;
+    hoverInSelection = false;
+    canvasEl?.setPointerCapture(evt.pointerId);
+  }
+
+  function handlePointerMove(evt: PointerEvent) {
+    if (mode !== 'timeline' || !chart?.scales?.x || !chart.chartArea) return;
+    const pos = getCanvasPos(evt);
+    if (!pos) return;
+
+    if (dragStartPx !== null && dragStartTs !== null) {
+      const clampedX = Math.max(chart.chartArea.left, Math.min(chart.chartArea.right, pos.x));
+      if (!isDragging && Math.abs(clampedX - dragStartPx) > 4) {
+        isDragging = true;
+        chart.tooltip?.setActiveElements([], { x: 0, y: 0 });
+      }
+      if (isDragging) {
+        const curTs = chart.scales.x.getValueForPixel(clampedX);
+        if (curTs !== undefined && Number.isFinite(curTs)) {
+          selection = {
+            startTs: Math.min(dragStartTs, curTs),
+            endTs: Math.max(dragStartTs, curTs),
+          };
+          chart.draw();
+        }
+      }
+      return;
+    }
+
+    const bounds = getSelectionPixelBounds();
+    const inside =
+      bounds !== null &&
+      isInsideChartArea(pos.x, pos.y) &&
+      pos.x >= bounds.left &&
+      pos.x <= bounds.right;
+    hoverInSelection = inside;
+    if (inside) {
+      hoverPos = pos;
+      chart.tooltip?.setActiveElements([], { x: 0, y: 0 });
+      chart.draw();
+    } else {
+      hoverPos = null;
+    }
+  }
+
+  function handlePointerUp(evt: PointerEvent) {
+    if (mode !== 'timeline') return;
+    if (canvasEl?.hasPointerCapture(evt.pointerId)) {
+      canvasEl.releasePointerCapture(evt.pointerId);
+    }
+    if (dragStartPx === null) return;
+    const x = getCanvasX(evt);
+    const wasDrag = isDragging && x !== null && Math.abs(x - dragStartPx) > 4;
+    dragStartPx = null;
+    dragStartTs = null;
+    isDragging = false;
+    if (!wasDrag) {
+      clearSelection();
+    } else if (selection && chart) {
+      const pos = getCanvasPos(evt);
+      if (pos) {
+        const bounds = getSelectionPixelBounds();
+        hoverInSelection =
+          bounds !== null &&
+          isInsideChartArea(pos.x, pos.y) &&
+          pos.x >= bounds.left &&
+          pos.x <= bounds.right;
+        hoverPos = hoverInSelection ? pos : null;
+      }
+      chart.draw();
+    }
+  }
+
+  function handlePointerLeave() {
+    if (!isDragging) {
+      hoverInSelection = false;
+      hoverPos = null;
+    }
+  }
+
+  const rangeHighlightPlugin = {
+    id: 'rangeHighlight',
+    afterDatasetsDraw(c: Chart) {
+      if (mode !== 'timeline' || !selection || !c.scales?.x || !c.chartArea) return;
+      const area = c.chartArea;
+      const xScale = c.scales.x;
+      const p1 = xScale.getPixelForValue(selection.startTs);
+      const p2 = xScale.getPixelForValue(selection.endTs);
+      const left = Math.max(area.left, Math.min(p1, p2));
+      const right = Math.min(area.right, Math.max(p1, p2));
+      if (right <= left) return;
+
+      const colors = readThemeChartColors();
+      const ctx = c.ctx;
+      ctx.save();
+      ctx.fillStyle = theme === 'terminal' ? 'rgba(56, 255, 130, 0.12)' : 'rgba(59, 130, 246, 0.14)';
+      ctx.fillRect(left, area.top, right - left, area.bottom - area.top);
+
+      ctx.strokeStyle = theme === 'terminal' ? colors.axisLeft : '#3b82f6';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(left, area.top);
+      ctx.lineTo(left, area.bottom);
+      ctx.moveTo(right, area.top);
+      ctx.lineTo(right, area.bottom);
+      ctx.stroke();
+      ctx.restore();
+    },
+  };
+
+  function getTimelineSpanMs(): number {
+    const points = validTimelinePoints;
+    const start =
+      timeseries?.sinceMs && timeseries.sinceMs > 0
+        ? timeseries.sinceMs
+        : points[0]?.timestamp;
+    return start === undefined ? 0 : Math.max(0, Date.now() - start);
+  }
+
   function buildChartData() {
     const colors = readThemeChartColors();
     if (mode === 'timeline') {
-      const points = timeseries?.points ?? [];
-      const bMs = timeseries?.bucketMs ?? 60_000;
-      const spanMs =
-        points.length >= 2 ? points[points.length - 1].bucket_ts - points[0].bucket_ts : 0;
+      const points = validTimelinePoints;
+      const spanMs = getTimelineSpanMs();
       return {
-        labels: points.map((p) => fmtBucketLabel(p.bucket_ts, bMs, spanMs)),
-        rawTimestamps: points.map((p) => p.bucket_ts),
+        labels: points.map((p) => fmtTimelineTick(p.timestamp, spanMs)),
+        rawTimestamps: points.map((p) => p.timestamp),
         datasets: SERIES_META.map((s) => ({
           label: s.label,
-          data: points.map((p) => p[s.field]),
+          data: points.map((p) => ({ x: p.timestamp, y: p[s.field] })),
           yAxisID: s.axis === 'right' ? 'yRight' : 'y',
           borderColor: colors.series[s.key],
           backgroundColor: colors.series[s.key] + '22',
@@ -77,9 +294,9 @@
           borderDash: s.axis === 'right' ? [5, 3] : undefined,
           pointRadius: points.length > 40 ? 0 : 2.5,
           pointHoverRadius: 4,
-          cubicInterpolationMode: 'monotone' as const,
-          tension: 0.2,
-          fill: false,
+          spanGaps: true,
+          tension: 0,
+          fill: 'origin',
           hidden: !visibleSeries[s.key],
         })),
       };
@@ -122,11 +339,16 @@
       desiredType === 'line'
         ? {
             x: {
+              type: 'linear' as const,
+              min: timeseries?.sinceMs && timeseries.sinceMs > 0 ? timeseries.sinceMs : undefined,
+              max: Date.now(),
               ticks: {
                 color: colors.muted,
                 maxRotation: 0,
                 autoSkipPadding: 14,
                 maxTicksLimit: 12,
+                callback: (value: string | number) =>
+                  fmtTimelineTick(Number(value), getTimelineSpanMs()),
               },
               grid: { color: colors.grid },
               border: { color: colors.border },
@@ -199,6 +421,8 @@
       plugins: {
         legend: { display: false },
         tooltip: {
+          enabled: true,
+          filter: () => !(mode === 'timeline' && (isDragging || (selection !== null && hoverInSelection))),
           backgroundColor: colors.surface,
           titleColor: colors.text,
           bodyColor: colors.text,
@@ -210,10 +434,7 @@
               if (!items.length) return '';
               const item = items[0];
               if (mode === 'timeline' && data.rawTimestamps[item.dataIndex] !== undefined) {
-                return fmtBucketTooltipTitle(
-                  data.rawTimestamps[item.dataIndex],
-                  timeseries?.bucketMs ?? 60_000,
-                );
+                return fmtTimestampTooltipTitle(data.rawTimestamps[item.dataIndex]);
               }
               return item.label;
             },
@@ -230,6 +451,7 @@
         type: desiredType,
         data,
         options: commonOptions,
+        plugins: [rangeHighlightPlugin],
       });
       chartType = desiredType;
     } else {
@@ -238,6 +460,31 @@
       chart.update('none');
     }
   }
+
+  $effect(() => {
+    // Clear selection when leaving timeline mode
+    if (mode !== 'timeline' && selection !== null) {
+      clearSelection();
+    }
+  });
+
+  $effect(() => {
+    if (!selection) return;
+    const onDocClick = (evt: MouseEvent) => {
+      if (chartWrapEl && !chartWrapEl.contains(evt.target as Node)) {
+        clearSelection();
+      }
+    };
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === 'Escape') clearSelection();
+    };
+    document.addEventListener('pointerdown', onDocClick);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocClick);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  });
 
   $effect(() => {
     // Track all reactive chart inputs
@@ -303,7 +550,20 @@
         </button>
       {/if}
 
-      {#if mode !== 'timeline'}
+      {#if mode === 'timeline' && selection && selectionStats}
+        <button
+          type="button"
+          class="ti-control px-2.5 py-1 text-xs font-mono-num flex items-center gap-1.5 cursor-pointer"
+          style="border-color: var(--accent);"
+          onclick={clearSelection}
+          title="Clear selected range"
+        >
+          <span>{selectionStats.requests} reqs · {fmtCompact(selectionStats.total)} tokens</span>
+          <span style="color: var(--muted);">×</span>
+        </button>
+      {:else if mode === 'timeline'}
+        <span class="text-xs" style="color: var(--muted);">Drag on graph to measure A → B</span>
+      {:else}
         <span class="text-xs" style="color: var(--muted);">Click a bar to drill into Timeline</span>
       {/if}
     </div>
@@ -365,8 +625,55 @@
     {/if}
   </div>
 
-  <div class="relative h-[280px] w-full">
-    <canvas bind:this={canvasEl}></canvas>
+  <div
+    bind:this={chartWrapEl}
+    class="relative h-[280px] w-full select-none"
+    style={mode === 'timeline' ? 'cursor: crosshair;' : undefined}
+  >
+    <canvas
+      bind:this={canvasEl}
+      onpointerdown={handlePointerDown}
+      onpointermove={handlePointerMove}
+      onpointerup={handlePointerUp}
+      onpointerleave={handlePointerLeave}
+    ></canvas>
+    {#if mode === 'timeline' && selectionStats && hoverInSelection && hoverPos && !isDragging}
+      <div
+        class="pointer-events-none absolute z-10 w-[236px] rounded-md border p-2.5 text-xs shadow-lg"
+        style="left: {tipCoords.left}px; top: {tipCoords.top}px; background: var(--surface); border-color: var(--border); color: var(--text);"
+      >
+        <div class="mb-1.5 pb-1 border-b" style="border-color: var(--border);">
+          <div class="font-medium">Selected Range (A → B)</div>
+          <div class="font-mono-num text-[10px]" style="color: var(--muted);">
+            {fmtTimestampTooltipTitle(selectionStats.startTs)}
+          </div>
+          <div class="font-mono-num text-[10px]" style="color: var(--muted);">
+            → {fmtTimestampTooltipTitle(selectionStats.endTs)}
+          </div>
+        </div>
+        <div class="space-y-1 font-mono-num">
+          <div class="flex items-center justify-between">
+            <span style="color: var(--muted);">Requests</span>
+            <span>{fmt(selectionStats.requests)}</span>
+          </div>
+          {#each SERIES_META as s (s.key)}
+            {#if visibleSeries[s.key]}
+              <div class="flex items-center justify-between">
+                <span class="flex items-center gap-1.5">
+                  <span class="inline-block w-2 h-2 rounded-full" style="background: var({s.cssVar});"></span>
+                  <span style="color: var(--muted);">{s.label}</span>
+                </span>
+                <span>{fmt(selectionStats[s.key])}</span>
+              </div>
+            {/if}
+          {/each}
+          <div class="flex items-center justify-between pt-1 border-t font-medium" style="border-color: var(--border);">
+            <span>Total</span>
+            <span>{fmt(selectionStats.total)}</span>
+          </div>
+        </div>
+      </div>
+    {/if}
     {#if isEmpty}
       <div
         class="absolute inset-0 flex items-center justify-center text-sm pointer-events-none"

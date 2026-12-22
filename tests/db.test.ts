@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { HeimdallDB, resolveAutoBucketMs } from '../src/db/sqlite.js';
+import { HeimdallDB } from '../src/db/sqlite.js';
 import type { TrackedEvent } from '../src/parsers/types.js';
 
 const event: TrackedEvent = {
@@ -67,7 +67,7 @@ describe('HeimdallDB', () => {
     }
   });
 
-  it('aggregates time-series buckets with model/client filtering', () => {
+  it('returns exact timeline points with model/client filtering', () => {
     const db = new HeimdallDB(':memory:');
     try {
       const base = Math.floor(1_700_000_000_000 / 60_000) * 60_000;
@@ -75,39 +75,40 @@ describe('HeimdallDB', () => {
       db.insertEvent({ ...event, id: 'r2', timestamp: base + 10_000, model: 'm1', client_hint: 'c1', input_tokens: 200, output_tokens: 20, cache_read_tokens: 100, reasoning_tokens: 10, total_tokens: 330 });
       db.insertEvent({ ...event, id: 'r3', timestamp: base + 120_000, model: 'm2', client_hint: 'c2', input_tokens: 50, output_tokens: 5, cache_read_tokens: 0, reasoning_tokens: 0, total_tokens: 55 });
 
-      const all = db.getTimeSeries({ sinceMs: base, bucketMs: 60_000 });
-      expect(all.bucketMs).toBe(60_000);
-      expect(all.points).toHaveLength(2);
+      const all = db.getTimeline({ sinceMs: base });
+      expect(all.points).toHaveLength(3);
       expect(all.points[0]).toMatchObject({
-        requests: 2,
-        input_tokens: 300,
-        output_tokens: 30,
-        cache_read_tokens: 150,
-        reasoning_tokens: 15,
-        total_tokens: 495,
+        timestamp: base,
+        input_tokens: 100,
+        output_tokens: 10,
+        cache_read_tokens: 50,
+        reasoning_tokens: 5,
+        total_tokens: 165,
+      });
+      expect(all.points[1]).toMatchObject({
+        timestamp: base + 10_000,
+        input_tokens: 200,
+        output_tokens: 20,
+        cache_read_tokens: 100,
+        reasoning_tokens: 10,
+        total_tokens: 330,
       });
 
-      const filtered = db.getTimeSeries({ sinceMs: base, bucketMs: 60_000, model: 'm2' });
+      const filtered = db.getTimeline({ sinceMs: base, model: 'm2' });
       expect(filtered.points).toHaveLength(1);
-      expect(filtered.points[0].input_tokens).toBe(50);
+      expect(filtered.points[0]).toMatchObject({ timestamp: base + 120_000, input_tokens: 50 });
 
-      const allTime = db.getTimeSeries({ sinceMs: 0 });
+      const allTime = db.getTimeline({ sinceMs: 0 });
       expect(allTime.points.length).toBeGreaterThanOrEqual(1);
-      expect(resolveAutoBucketMs(300_000)).toBe(10_000);
-      expect(resolveAutoBucketMs(3_600_000)).toBe(120_000);
-      expect(resolveAutoBucketMs(86_400_000)).toBe(1_800_000);
 
-      // Recent multi-day gap should be zero-filled so the time axis is linear
+      // Requests across a gap remain separate observations; no empty points are synthesized.
       const day = 86_400_000;
       const nowDay = Math.floor(Date.now() / day) * day;
       db.insertEvent({ ...event, id: 'g1', timestamp: nowDay - 3 * day, input_tokens: 100, total_tokens: 100 });
       db.insertEvent({ ...event, id: 'g2', timestamp: nowDay, input_tokens: 200, total_tokens: 200 });
-      const filled = db.getTimeSeries({ sinceMs: nowDay - 3 * day, bucketMs: day });
-      expect(filled.points).toHaveLength(4);
-      expect(filled.points[0].input_tokens).toBe(100);
-      expect(filled.points[1].input_tokens).toBe(0);
-      expect(filled.points[2].input_tokens).toBe(0);
-      expect(filled.points[3].input_tokens).toBe(200);
+      const separated = db.getTimeline({ sinceMs: nowDay - 3 * day });
+      expect(separated.points).toHaveLength(2);
+      expect(separated.points.map((point) => point.timestamp)).toEqual([nowDay - 3 * day, nowDay]);
     } finally {
       db.close();
     }

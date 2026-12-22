@@ -116,7 +116,7 @@ heimdall proxy (:8787)
 Dashboard Server (:8788)
    ├── Serves bundled Svelte 5 SPA from dist/ui/public/
    ├── /api/stats?sinceSec=          → KPI totals + group summaries
-   ├── /api/timeseries?sinceSec=     → auto-bucketed, zero-filled series
+   ├── /api/timeseries?sinceSec=     → exact per-request token observations
    ├── /api/requests                 → metadata list (fast, no bodies)
    ├── /api/requests/:id             → reconstructed bodies & prompts
    ├── /api/requests/:id/context     → on-demand getEntireContext()
@@ -135,11 +135,11 @@ Offline CLI Jobs (run manually or via cron)
 
 - **Stack & bundling**: Built with **Svelte 5 + Vite 6 + Tailwind v4 + tree-shaken Chart.js 4**. Only the Chart.js controllers/scales/plugins actually used are registered (`LineController`, `BarController`, `Tooltip`, `Filler`), and `chart.js` is split into its own cacheable chunk (`~61 kB` gzip). All frontend libraries live in `devDependencies`, keeping runtime deployments lean on the Raspberry Pi.
 - **Themes (`Light` / `Dark` / `Terminal`)**: Driven purely by CSS custom properties (`data-theme` on `<html>`, persisted in `localStorage` with a pre-paint inline script to avoid FOUT). Chart.js reads those CSS variables directly via `readThemeChartColors()` so switching themes updates the graph instantly with no duplicate color tables or re-fetches.
-- **Single top time filter**: Presets (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`, `All`) plus a custom duration input (`30s`, `5m`, `1h30m`, `2d`, `1w`, or bare seconds) convert to seconds (`sinceSec`). Redundant in-chart bucket controls were removed — the backend selects the bucket size automatically via `resolveAutoBucketMs(spanMs)`.
-- **Linear multi-day timeline**: `getTimeSeries()` zero-fills missing time buckets (up to `500` buckets) so idle gaps on `> 1d` ranges keep true visual proportions instead of collapsing together. Labels automatically include the date (`Mon D HH:mm`, 24h) when the span exceeds `1d`, and lines use `cubicInterpolationMode: 'monotone'` with `min: 0` to prevent spline dips below zero.
+- **Single top time filter**: Presets (`5m`, `15m`, `1h`, `6h`, `24h`, `7d`, `All`) plus a custom duration input (`30s`, `5m`, `1h30m`, `2d`, `1w`, or bare seconds) convert to seconds (`sinceSec`) and filter individual timeline observations.
+- **Exact request timeline**: Each request is plotted at its original timestamp with its reported token counts; there is no bucketing, averaging, or synthetic zero points. The linear time axis preserves gaps between requests, and straight lines connect observations.
 - **Dual Y-axis with standardized color families** (`Timeline` mode):
-  - **Left axis (`y`) — Prompt volume (`Input`, `Cache Read`)**: solid lines, cool family (Blue/Cyan in Light & Dark; Green/Cyan in Terminal).
-  - **Right axis (`yRight`) — Generation (`Output`, `Reasoning`)**: dashed lines (`[5, 3]`), warm family (Amber/Rose in Light & Dark; Yellow/Pink in Terminal).
+  - **Left axis (`y`) — Prompt tokens (`Input`, `Cache Read`)**: solid lines, cool family (Blue/Cyan in Light & Dark; Green/Cyan in Terminal).
+  - **Right axis (`yRight`) — Generated tokens (`Output`, `Reasoning`)**: dashed lines (`[5, 3]`), warm family (Amber/Rose in Light & Dark; Yellow/Pink in Terminal).
   - Either axis auto-hides when both of its series are toggled off. Toggle states persist in `localStorage`.
 - **Views & drill-down**: Switch between `Timeline` (4-line dual-axis), `By Model` (stacked bar), and `By Client` (stacked bar). Clicking any bar or summary table row drills into a filtered `Timeline`.
 - **Server static serving**: `dist/ui/public/` is served directly by Node with MIME mapping, path-traversal protection, and `immutable` caching on `/assets/*`.

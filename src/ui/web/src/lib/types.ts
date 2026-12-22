@@ -37,20 +37,18 @@ export interface StatsResponse {
   byConv: SummaryRow[];
 }
 
-export interface TimeSeriesPoint {
-  bucket_ts: number;
-  requests: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  reasoning_tokens: number;
-  total_tokens: number;
+export interface TimelinePoint {
+  timestamp: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  reasoning_tokens: number | null;
+  total_tokens: number | null;
 }
 
-export interface TimeSeriesResponse {
+export interface TimelineResponse {
   sinceMs: number;
-  bucketMs: number;
-  points: TimeSeriesPoint[];
+  points: TimelinePoint[];
 }
 
 export interface RequestRow {

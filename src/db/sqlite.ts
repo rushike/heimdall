@@ -28,29 +28,13 @@ export interface SummaryRow {
   avg_ttft_ms: number | null;
 }
 
-export interface TimeSeriesPoint {
-  bucket_ts: number;
-  requests: number;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  reasoning_tokens: number;
-  total_tokens: number;
-}
-
-export function resolveAutoBucketMs(spanMs: number): number {
-  const SEC = 1000;
-  const MIN = 60 * SEC;
-  const HOUR = 60 * MIN;
-  const DAY = 24 * HOUR;
-  if (spanMs <= 5 * MIN) return 10 * SEC;
-  if (spanMs <= 30 * MIN) return 30 * SEC;
-  if (spanMs <= 2 * HOUR) return 2 * MIN;
-  if (spanMs <= 8 * HOUR) return 10 * MIN;
-  if (spanMs <= 36 * HOUR) return 30 * MIN;
-  if (spanMs <= 8 * DAY) return 3 * HOUR;
-  if (spanMs <= 35 * DAY) return DAY;
-  return 7 * DAY;
+export interface TimelinePoint {
+  timestamp: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  reasoning_tokens: number | null;
+  total_tokens: number | null;
 }
 
 export interface OverallStats {
@@ -444,30 +428,14 @@ export class HeimdallDB {
       .all(sinceMs) as SummaryRow[];
   }
 
-  getTimeSeries(
+  getTimeline(
     opts: {
       sinceMs?: number;
-      bucketMs?: number;
       model?: string;
       client?: string;
     } = {},
-  ): { sinceMs: number; bucketMs: number; points: TimeSeriesPoint[] } {
+  ): { sinceMs: number; points: TimelinePoint[] } {
     const sinceMs = Math.max(0, Math.floor(opts.sinceMs ?? 0));
-    const now = Date.now();
-    let spanMs = sinceMs > 0 ? Math.max(now - sinceMs, 1000) : 0;
-
-    if (spanMs <= 0) {
-      const minRow = this.db
-        .prepare('SELECT MIN(timestamp) AS min_ts FROM requests')
-        .get() as { min_ts: number | null };
-      spanMs = minRow.min_ts ? Math.max(now - minRow.min_ts, 60_000) : 24 * 3_600_000;
-    }
-
-    const bucketMs =
-      opts.bucketMs && Number.isFinite(opts.bucketMs) && opts.bucketMs >= 1000
-        ? Math.floor(opts.bucketMs)
-        : resolveAutoBucketMs(spanMs);
-
     const clauses = ['timestamp >= ?'];
     const params: unknown[] = [sinceMs];
     if (opts.model) {
@@ -482,54 +450,15 @@ export class HeimdallDB {
     const rawPoints = this.db
       .prepare(
         `
-      SELECT
-        (CAST(timestamp AS INTEGER) / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket_ts,
-        COUNT(*) AS requests,
-        COALESCE(SUM(input_tokens), 0) AS input_tokens,
-        COALESCE(SUM(output_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
-        COALESCE(SUM(reasoning_tokens), 0) AS reasoning_tokens,
-        COALESCE(SUM(total_tokens), 0) AS total_tokens
+      SELECT timestamp, input_tokens, output_tokens, cache_read_tokens, reasoning_tokens, total_tokens
       FROM requests
       WHERE ${clauses.join(' AND ')}
-      GROUP BY bucket_ts
-      ORDER BY bucket_ts ASC
+      ORDER BY timestamp ASC, id ASC
     `,
       )
-      .all(bucketMs, bucketMs, ...params) as TimeSeriesPoint[];
+      .all(...params) as TimelinePoint[];
 
-    const MAX_FILLED_BUCKETS = 500;
-    let points = rawPoints;
-
-    if (rawPoints.length > 0) {
-      const startBucket =
-        sinceMs > 0 ? Math.floor(sinceMs / bucketMs) * bucketMs : rawPoints[0].bucket_ts;
-      const lastDataBucket = rawPoints[rawPoints.length - 1].bucket_ts;
-      const endBucket = Math.max(Math.floor(now / bucketMs) * bucketMs, lastDataBucket);
-      const bucketCount = Math.floor((endBucket - startBucket) / bucketMs) + 1;
-
-      if (bucketCount > rawPoints.length && bucketCount <= MAX_FILLED_BUCKETS) {
-        const byTs = new Map<number, TimeSeriesPoint>();
-        for (const p of rawPoints) byTs.set(p.bucket_ts, p);
-        const filled: TimeSeriesPoint[] = [];
-        for (let ts = startBucket; ts <= endBucket; ts += bucketMs) {
-          filled.push(
-            byTs.get(ts) ?? {
-              bucket_ts: ts,
-              requests: 0,
-              input_tokens: 0,
-              output_tokens: 0,
-              cache_read_tokens: 0,
-              reasoning_tokens: 0,
-              total_tokens: 0,
-            },
-          );
-        }
-        points = filled;
-      }
-    }
-
-    return { sinceMs, bucketMs, points };
+    return { sinceMs, points: rawPoints };
   }
 
   getRecentRequests(opts: {

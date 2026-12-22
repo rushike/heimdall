@@ -10,7 +10,7 @@
     SeriesKey,
     StatsResponse,
     ThemeMode,
-    TimeSeriesResponse,
+    TimelineResponse,
   } from './lib/types';
 
   const THEME_STORAGE_KEY = 'heimdall-theme';
@@ -60,7 +60,7 @@
   let drillFilter = $state<{ model?: string; client?: string }>({});
 
   let stats = $state<StatsResponse | null>(null);
-  let timeseries = $state<TimeSeriesResponse | null>(null);
+  let timeseries = $state<TimelineResponse | null>(null);
   let requests = $state<RequestRow[]>([]);
 
   let filterProvider = $state('');
@@ -128,7 +128,7 @@
     const params = new URLSearchParams({ sinceSec: String(sinceSec) });
     if (drillFilter.model) params.set('model', drillFilter.model);
     if (drillFilter.client) params.set('client', drillFilter.client);
-    timeseries = await fetchJson<TimeSeriesResponse>(`/api/timeseries?${params.toString()}`);
+    timeseries = await fetchJson<TimelineResponse>(`/api/timeseries?${params.toString()}`);
   }
 
   async function loadRequests() {
