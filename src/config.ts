@@ -1,6 +1,51 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export type UpstreamAuthMode = 'none' | 'basic' | 'negotiate' | 'auto';
+
+export interface UpstreamProxyConfig {
+  /** e.g. "http://proxy.corp.local:8080" */
+  url: string;
+  /** Default: 'auto' if credentials provided, else 'none' */
+  auth?: UpstreamAuthMode;
+  /** Optional Kerberos SPN override (default: `HTTP@<proxyHost>`) */
+  spn?: string | null;
+  /**
+   * Optional command that outputs a base64 SPNEGO Negotiate token to stdout.
+   * Called with args `[spn, challengeBase64]`. Defaults to `scripts/kerberos-token.mjs`.
+   */
+  tokenCommand?: string | null;
+  /** Optional Basic auth username */
+  username?: string | null;
+  /** Optional Basic auth password */
+  password?: string | null;
+  /** Hostname patterns that bypass the upstream proxy (e.g. "127.0.0.1", "localhost", "*.internal") */
+  bypass?: string[];
+}
+
+export interface MockRule {
+  /** Exact host, wildcard host (`*.example.com`), or URL prefix/glob (`https://api.openai.com/v1/*`) */
+  match: string;
+  /** Optional HTTP method filter (e.g. "GET", "POST"). Matches all if omitted. */
+  method?: string;
+  /** HTTP status code to return (e.g. 200, 403, 204). */
+  status: number;
+  /** Optional response headers. Auto-infers `content-type` if omitted. */
+  headers?: Record<string, string>;
+  /** Response body: string or JSON value (object/array auto-stringified). */
+  body?: string | Record<string, unknown> | unknown[];
+  /** Default: true */
+  enabled?: boolean;
+  /**
+   * Override for host-only HTTPS rules on non-LLM hosts:
+   * - true: MITM the host so clients receive full HTTP status/headers/body over TLS
+   * - false: reject directly at CONNECT time without TLS MITM
+   * Default (omitted): auto-MITM when `body` is defined, else reject at CONNECT.
+   */
+  mitm?: boolean;
+}
 
 export interface ProxyConfig {
   proxyPort: number;
@@ -13,6 +58,12 @@ export interface ProxyConfig {
   maxInspectBytes: number;
   llmHosts: string[];
   verbose?: boolean;
+  upstreamProxy?: UpstreamProxyConfig | null;
+  rules?: MockRule[];
+}
+
+export interface RawConfigFile extends Partial<Omit<ProxyConfig, 'dataDir'>> {
+  dataDir?: string | null;
 }
 
 export const DEFAULT_LLM_HOSTS: string[] = [
@@ -35,10 +86,22 @@ export const DEFAULT_LLM_HOSTS: string[] = [
 export const DEFAULT_MAX_INSPECT_BYTES = 50 * 1024 * 1024;
 export const DEFAULT_CDC_THRESHOLD_BYTES = 16 * 1024;
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function getBundledDefaultConfigPath(): string {
+  // Works from both src/config.ts and dist/config.js
+  return path.resolve(__dirname, '..', 'config.default.json');
+}
+
+export function getConfigDir(): string {
+  return process.env.HEIMDALL_CONFIG_DIR || path.join(os.homedir(), '.heimdall');
+}
+
+export function getDefaultConfigPath(): string {
+  return process.env.HEIMDALL_CONFIG || path.join(getConfigDir(), 'config.json');
+}
+
 export function getDefaultDataDir(): string {
-  if (process.env.HEIMDALL_DATA_DIR) {
-    return process.env.HEIMDALL_DATA_DIR;
-  }
   const home = os.homedir();
   if (process.platform === 'darwin') {
     return path.join(home, 'Library', 'Application Support', 'heimdall');
@@ -49,76 +112,233 @@ export function getDefaultDataDir(): string {
   return path.join(process.env.XDG_DATA_HOME || path.join(home, '.local', 'share'), 'heimdall');
 }
 
-export function loadConfig(overrides: Partial<ProxyConfig> = {}): ProxyConfig {
-  const dataDir = overrides.dataDir || getDefaultDataDir();
-  const configPath = path.join(dataDir, 'config.json');
+export interface EnsureConfigResult {
+  configDir: string;
+  defaultPath: string;
+  configPath: string;
+  createdConfig: boolean;
+}
 
-  let fileConfig: Partial<ProxyConfig> = {};
-  try {
-    if (fs.existsSync(configPath)) {
-      fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Partial<ProxyConfig>;
-    }
-  } catch {
-    // Ignore malformed config.json and fall back to defaults
+/**
+ * Ensures `~/.heimdall/config.default.json` is up to date and creates
+ * `~/.heimdall/config.json` once if it does not already exist.
+ * Never overwrites an existing user `config.json`.
+ */
+export function ensureConfigFiles(configDir = getConfigDir()): EnsureConfigResult {
+  const bundledPath = getBundledDefaultConfigPath();
+  const defaultPath = path.join(configDir, 'config.default.json');
+  const configPath = path.join(configDir, 'config.json');
+
+  fs.mkdirSync(configDir, { recursive: true });
+
+  if (fs.existsSync(bundledPath)) {
+    fs.copyFileSync(bundledPath, defaultPath);
   }
 
-  const envCapture = process.env.CAPTURE_BODIES;
+  let createdConfig = false;
+  if (!fs.existsSync(configPath) && fs.existsSync(bundledPath)) {
+    fs.copyFileSync(bundledPath, configPath);
+    createdConfig = true;
+  }
+
+  return { configDir, defaultPath, configPath, createdConfig };
+}
+
+function readJsonFile<T>(filePath: string): T | null {
+  try {
+    if (fs.existsSync(filePath)) {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+    }
+  } catch {
+    // Ignore malformed JSON and fall back to defaults
+  }
+  return null;
+}
+
+function parsePositiveInt(val: string | undefined): number | undefined {
+  if (val === undefined) return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+}
+
+function parseBoolean(val: string | undefined): boolean | undefined {
+  if (val === undefined) return undefined;
+  const normalized = val.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1') return true;
+  if (normalized === 'false' || normalized === '0') return false;
+  return undefined;
+}
+
+function parseAuthMode(val: string | undefined): UpstreamAuthMode | undefined {
+  if (!val) return undefined;
+  const lower = val.trim().toLowerCase();
+  if (lower === 'none' || lower === 'basic' || lower === 'negotiate' || lower === 'auto') {
+    return lower;
+  }
+  return undefined;
+}
+
+function parseCsv(val: string | undefined): string[] {
+  if (!val) return [];
+  return val
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export interface LoadConfigOptions {
+  configPath?: string;
+  rulesFile?: string;
+}
+
+/**
+ * Loads effective Heimdall configuration.
+ * Precedence (highest -> lowest):
+ *   1. Explicit `overrides` (CLI flags / programmatic)
+ *   2. `HEIMDALL_*` environment variables
+ *   3. `~/.heimdall/config.json` (or `--config` / `HEIMDALL_CONFIG`)
+ *   4. Bundled `config.default.json`
+ */
+export function loadConfig(
+  overrides: Partial<ProxyConfig> = {},
+  options: LoadConfigOptions = {},
+): ProxyConfig {
+  const explicitConfigPath = options.configPath || process.env.HEIMDALL_CONFIG;
+  if (!explicitConfigPath) {
+    try {
+      ensureConfigFiles();
+    } catch {
+      // Non-fatal: continue with bundled defaults if config dir isn't writable
+    }
+  }
+
+  const bundledDefaults = readJsonFile<RawConfigFile>(getBundledDefaultConfigPath()) ?? {};
+  const configPath = explicitConfigPath || path.join(getConfigDir(), 'config.json');
+  const fileConfig = readJsonFile<RawConfigFile>(configPath) ?? {};
+
+  const dataDir =
+    overrides.dataDir ||
+    process.env.HEIMDALL_DATA_DIR ||
+    fileConfig.dataDir ||
+    bundledDefaults.dataDir ||
+    getDefaultDataDir();
+
   const captureBodies =
     overrides.captureBodies ??
-    (envCapture !== undefined ? envCapture === 'true' || envCapture === '1' : undefined) ??
+    parseBoolean(process.env.HEIMDALL_CAPTURE_BODIES) ??
     fileConfig.captureBodies ??
+    bundledDefaults.captureBodies ??
     true;
-
-  const parsePositiveInt = (val: string | undefined): number | undefined => {
-    if (val === undefined) return undefined;
-    const n = Number(val);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
-  };
 
   const cdcThresholdBytes =
     overrides.cdcThresholdBytes ??
-    parsePositiveInt(process.env.CDC_THRESHOLD_BYTES) ??
+    parsePositiveInt(process.env.HEIMDALL_CDC_THRESHOLD_BYTES) ??
     fileConfig.cdcThresholdBytes ??
+    bundledDefaults.cdcThresholdBytes ??
     DEFAULT_CDC_THRESHOLD_BYTES;
 
   const responseCdcThresholdBytes =
     overrides.responseCdcThresholdBytes ??
-    parsePositiveInt(process.env.RESPONSE_CDC_THRESHOLD_BYTES) ??
+    parsePositiveInt(process.env.HEIMDALL_RESPONSE_CDC_THRESHOLD_BYTES) ??
     fileConfig.responseCdcThresholdBytes ??
+    bundledDefaults.responseCdcThresholdBytes ??
     cdcThresholdBytes;
 
-  const extraHosts = (process.env.LLM_HOSTS || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const maxInspectBytes =
+    overrides.maxInspectBytes ??
+    parsePositiveInt(process.env.HEIMDALL_MAX_INSPECT_BYTES) ??
+    fileConfig.maxInspectBytes ??
+    bundledDefaults.maxInspectBytes ??
+    DEFAULT_MAX_INSPECT_BYTES;
 
+  const verbose =
+    overrides.verbose ??
+    parseBoolean(process.env.HEIMDALL_VERBOSE) ??
+    fileConfig.verbose ??
+    bundledDefaults.verbose ??
+    false;
+
+  const extraHosts = parseCsv(process.env.HEIMDALL_LLM_HOSTS);
   const mergedHosts = Array.from(
     new Set([
-      ...(fileConfig.llmHosts ?? DEFAULT_LLM_HOSTS),
+      ...(fileConfig.llmHosts ?? bundledDefaults.llmHosts ?? DEFAULT_LLM_HOSTS),
       ...(overrides.llmHosts ?? []),
       ...extraHosts,
     ]),
   );
 
+  // Merge upstreamProxy config
+  const baseUpstream = overrides.upstreamProxy !== undefined
+    ? overrides.upstreamProxy
+    : (fileConfig.upstreamProxy ?? bundledDefaults.upstreamProxy ?? null);
+  const envUpstreamUrl = process.env.HEIMDALL_UPSTREAM_PROXY?.trim();
+  const envUpstreamAuth = parseAuthMode(process.env.HEIMDALL_UPSTREAM_AUTH);
+  const envUpstreamSpn = process.env.HEIMDALL_UPSTREAM_SPN?.trim();
+  const envUpstreamTokenCmd = process.env.HEIMDALL_UPSTREAM_TOKEN_CMD?.trim();
+  const envUpstreamUser = process.env.HEIMDALL_UPSTREAM_USER;
+  const envUpstreamPass = process.env.HEIMDALL_UPSTREAM_PASS;
+  const envNoProxy = parseCsv(process.env.HEIMDALL_NO_PROXY);
+
+  let upstreamProxy: UpstreamProxyConfig | null = null;
+  const resolvedUrl = envUpstreamUrl || baseUpstream?.url || '';
+  if (resolvedUrl) {
+    const mergedBypass = Array.from(
+      new Set([
+        ...(baseUpstream?.bypass ?? []),
+        ...envNoProxy,
+      ]),
+    );
+    upstreamProxy = {
+      url: resolvedUrl,
+      auth: envUpstreamAuth ?? baseUpstream?.auth ?? undefined,
+      spn: envUpstreamSpn ?? baseUpstream?.spn ?? null,
+      tokenCommand: envUpstreamTokenCmd ?? baseUpstream?.tokenCommand ?? null,
+      username: envUpstreamUser ?? baseUpstream?.username ?? null,
+      password: envUpstreamPass ?? baseUpstream?.password ?? null,
+      bypass: mergedBypass.length > 0 ? mergedBypass : undefined,
+    };
+  }
+
+  // Load rules (CLI --rules-file / HEIMDALL_RULES_FILE overrides config.json rules if provided)
+  const rulesFilePath = options.rulesFile || process.env.HEIMDALL_RULES_FILE;
+  let rules: MockRule[] = [];
+  if (overrides.rules !== undefined) {
+    rules = overrides.rules;
+  } else if (rulesFilePath) {
+    const loaded = readJsonFile<MockRule[]>(rulesFilePath);
+    rules = Array.isArray(loaded) ? loaded : [];
+  } else {
+    rules = fileConfig.rules ?? bundledDefaults.rules ?? [];
+  }
+
   return {
     proxyPort:
       overrides.proxyPort ??
-      (process.env.HEIMDALL_PORT ? Number(process.env.HEIMDALL_PORT) : undefined) ??
+      parsePositiveInt(process.env.HEIMDALL_PORT) ??
       fileConfig.proxyPort ??
+      bundledDefaults.proxyPort ??
       8787,
     uiPort:
       overrides.uiPort ??
-      (process.env.HEIMDALL_UI_PORT ? Number(process.env.HEIMDALL_UI_PORT) : undefined) ??
+      parsePositiveInt(process.env.HEIMDALL_UI_PORT) ??
       fileConfig.uiPort ??
+      bundledDefaults.uiPort ??
       8788,
-    host: overrides.host ?? process.env.HEIMDALL_HOST ?? fileConfig.host ?? '127.0.0.1',
+    host:
+      overrides.host ??
+      process.env.HEIMDALL_HOST ??
+      fileConfig.host ??
+      bundledDefaults.host ??
+      '127.0.0.1',
     dataDir,
     captureBodies,
     cdcThresholdBytes,
     responseCdcThresholdBytes,
-    maxInspectBytes: overrides.maxInspectBytes ?? fileConfig.maxInspectBytes ?? DEFAULT_MAX_INSPECT_BYTES,
+    maxInspectBytes,
     llmHosts: mergedHosts,
-    verbose: overrides.verbose ?? fileConfig.verbose ?? false,
+    verbose,
+    upstreamProxy,
+    rules,
   };
 }
 
@@ -143,4 +363,277 @@ export function matchHostPattern(hostname: string, pattern: string): boolean {
 
 export function isLlmHost(hostname: string, llmHosts: string[]): boolean {
   return llmHosts.some((pattern) => matchHostPattern(hostname, pattern));
+}
+
+const FORBIDDEN_PATH_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export interface ConfigLookupResult {
+  found: boolean;
+  value: unknown;
+}
+
+/**
+ * Safely looks up a dotted key path (e.g. `upstreamProxy.auth`) on a config object.
+ * Distinguishes explicit `null` values (`found: true, value: null`) from missing keys.
+ */
+export function getConfigValueByPath(
+  obj: unknown,
+  dottedKey: string,
+): ConfigLookupResult {
+  const parts = dottedKey.split('.');
+  if (parts.length === 0 || parts.some((p) => !p || FORBIDDEN_PATH_KEYS.has(p))) {
+    return { found: false, value: undefined };
+  }
+
+  let current: unknown = obj;
+  for (const part of parts) {
+    if (current === null || current === undefined || typeof current !== 'object') {
+      return { found: false, value: undefined };
+    }
+    if (!(part in current)) {
+      return { found: false, value: undefined };
+    }
+    current = (current as Record<string, unknown>)[part];
+  }
+
+  return { found: true, value: current };
+}
+
+type KeyKind = 'string' | 'int' | 'bool' | 'auth' | 'stringArray' | 'rules' | 'upstreamProxy';
+
+interface KeySchema {
+  kind: KeyKind;
+  nullable?: boolean;
+}
+
+const CONFIG_KEY_SCHEMA: Record<string, KeySchema> = {
+  host: { kind: 'string' },
+  dataDir: { kind: 'string', nullable: true },
+  proxyPort: { kind: 'int' },
+  uiPort: { kind: 'int' },
+  cdcThresholdBytes: { kind: 'int' },
+  responseCdcThresholdBytes: { kind: 'int' },
+  maxInspectBytes: { kind: 'int' },
+  captureBodies: { kind: 'bool' },
+  verbose: { kind: 'bool' },
+  llmHosts: { kind: 'stringArray' },
+  rules: { kind: 'rules' },
+  upstreamProxy: { kind: 'upstreamProxy', nullable: true },
+  'upstreamProxy.url': { kind: 'string' },
+  'upstreamProxy.auth': { kind: 'auth' },
+  'upstreamProxy.spn': { kind: 'string', nullable: true },
+  'upstreamProxy.tokenCommand': { kind: 'string', nullable: true },
+  'upstreamProxy.username': { kind: 'string', nullable: true },
+  'upstreamProxy.password': { kind: 'string', nullable: true },
+  'upstreamProxy.bypass': { kind: 'stringArray' },
+};
+
+function isJsonContainerKind(kind: KeyKind): boolean {
+  return kind === 'stringArray' || kind === 'rules' || kind === 'upstreamProxy';
+}
+
+function readJsonFromPath(filePath: string): unknown {
+  const resolved = path.resolve(process.cwd(), filePath);
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`JSON file not found: ${resolved}`);
+  }
+  const raw = fs.readFileSync(resolved, 'utf8');
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Invalid JSON in ${resolved}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function validateStringArray(key: string, value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((v) => typeof v === 'string')) {
+    throw new Error(`"${key}" must be a JSON array of strings`);
+  }
+  return value;
+}
+
+function validateRules(value: unknown): MockRule[] {
+  if (!Array.isArray(value)) {
+    throw new Error('"rules" must be a JSON array of rule objects');
+  }
+  for (let i = 0; i < value.length; i++) {
+    const r = value[i] as Record<string, unknown> | null;
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      throw new Error(`"rules[${i}]" must be an object`);
+    }
+    if (typeof r.match !== 'string' || !r.match.trim()) {
+      throw new Error(`"rules[${i}].match" must be a non-empty string`);
+    }
+    if (typeof r.status !== 'number' || !Number.isInteger(r.status) || r.status < 100 || r.status > 599) {
+      throw new Error(`"rules[${i}].status" must be an HTTP status integer (100-599)`);
+    }
+  }
+  return value as MockRule[];
+}
+
+function validateUpstreamProxy(value: unknown): UpstreamProxyConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('"upstreamProxy" must be a JSON object or null');
+  }
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.url !== 'string' || !obj.url.trim()) {
+    throw new Error('"upstreamProxy.url" must be a non-empty string');
+  }
+  if (obj.auth !== undefined && obj.auth !== null && !parseAuthMode(String(obj.auth))) {
+    throw new Error('"upstreamProxy.auth" must be one of: none, basic, negotiate, auto');
+  }
+  if (obj.bypass !== undefined && obj.bypass !== null) {
+    validateStringArray('upstreamProxy.bypass', obj.bypass);
+  }
+  return value as UpstreamProxyConfig;
+}
+
+function resolveAndValidateValue(key: string, rawValue: string, schema: KeySchema): unknown {
+  let loadedFromJson = false;
+  let candidate: unknown = rawValue;
+
+  if (rawValue.startsWith('@')) {
+    candidate = readJsonFromPath(rawValue.slice(1));
+    loadedFromJson = true;
+  } else if (isJsonContainerKind(schema.kind)) {
+    if (rawValue === 'null' && schema.nullable) {
+      return null;
+    }
+    if (rawValue.toLowerCase().endsWith('.json') && fs.existsSync(path.resolve(process.cwd(), rawValue))) {
+      candidate = readJsonFromPath(rawValue);
+      loadedFromJson = true;
+    } else if (rawValue.trim().startsWith('[') || rawValue.trim().startsWith('{')) {
+      try {
+        candidate = JSON.parse(rawValue);
+        loadedFromJson = true;
+      } catch (err) {
+        throw new Error(
+          `Invalid inline JSON for "${key}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    } else {
+      throw new Error(
+        `"${key}" expects a JSON file path (e.g. /path/file.json or @/path/file.json) or inline JSON`,
+      );
+    }
+  } else if (rawValue === 'null') {
+    if (schema.nullable) return null;
+    throw new Error(`"${key}" cannot be null`);
+  }
+
+  switch (schema.kind) {
+    case 'string':
+      if (typeof candidate !== 'string') {
+        throw new Error(`"${key}" must be a string`);
+      }
+      return candidate;
+    case 'int': {
+      const n = loadedFromJson ? candidate : Number(candidate);
+      if (typeof n !== 'number' || !Number.isInteger(n) || n <= 0) {
+        throw new Error(`"${key}" must be a positive integer`);
+      }
+      return n;
+    }
+    case 'bool': {
+      if (typeof candidate === 'boolean') return candidate;
+      const parsed = parseBoolean(String(candidate));
+      if (parsed === undefined) {
+        throw new Error(`"${key}" must be a boolean (true or false)`);
+      }
+      return parsed;
+    }
+    case 'auth': {
+      const parsed = parseAuthMode(String(candidate));
+      if (!parsed) {
+        throw new Error(`"${key}" must be one of: none, basic, negotiate, auto`);
+      }
+      return parsed;
+    }
+    case 'stringArray':
+      return validateStringArray(key, candidate);
+    case 'rules':
+      return validateRules(candidate);
+    case 'upstreamProxy':
+      if (candidate === null && schema.nullable) return null;
+      return validateUpstreamProxy(candidate);
+  }
+}
+
+export interface ApplyConfigResult {
+  configPath: string;
+  updatedKeys: string[];
+  config: Record<string, unknown>;
+}
+
+/**
+ * Applies one or more `key=value` assignments directly to `config.json` with
+ * schema validation, JSON file loading for array/object keys, dotted nested
+ * paths, replace semantics, and atomic temp-file + rename persistence.
+ */
+export function applyConfigAssignments(
+  configPath: string,
+  assignments: string[],
+  options: { isDefaultPath?: boolean } = {},
+): ApplyConfigResult {
+  if (assignments.length === 0) {
+    throw new Error('No config assignments provided');
+  }
+
+  // Validate and parse all assignments BEFORE touching disk
+  const parsedUpdates: Array<{ key: string; value: unknown }> = [];
+  for (const entry of assignments) {
+    const eqIdx = entry.indexOf('=');
+    if (eqIdx <= 0) {
+      throw new Error(`Invalid assignment "${entry}". Expected key=value.`);
+    }
+    const key = entry.slice(0, eqIdx).trim();
+    const rawValue = entry.slice(eqIdx + 1);
+    const schema = CONFIG_KEY_SCHEMA[key];
+    if (!schema) {
+      const validKeys = Object.keys(CONFIG_KEY_SCHEMA).join(', ');
+      throw new Error(`Unknown config key "${key}". Valid keys: ${validKeys}`);
+    }
+    const value = resolveAndValidateValue(key, rawValue, schema);
+    parsedUpdates.push({ key, value });
+  }
+
+  if (options.isDefaultPath) {
+    try {
+      ensureConfigFiles();
+    } catch {
+      // Proceed to create target directly
+    }
+  }
+
+  const existing = readJsonFile<Record<string, unknown>>(configPath) ?? {};
+  const next: Record<string, unknown> = { ...existing };
+
+  for (const { key, value } of parsedUpdates) {
+    const parts = key.split('.');
+    if (parts.length === 1) {
+      next[parts[0]] = value;
+    } else if (parts.length === 2) {
+      const [parentKey, childKey] = parts;
+      const existingParent = next[parentKey];
+      const parentObj =
+        existingParent && typeof existingParent === 'object' && !Array.isArray(existingParent)
+          ? { ...(existingParent as Record<string, unknown>) }
+          : {};
+      parentObj[childKey] = value;
+      next[parentKey] = parentObj;
+    }
+  }
+
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, configPath);
+
+  return {
+    configPath,
+    updatedKeys: parsedUpdates.map((u) => u.key),
+    config: next,
+  };
 }

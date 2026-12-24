@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type Database from 'better-sqlite3';
+import type { SqliteDatabase, SqliteStatement } from '../db/driver.js';
 import {
   compressBuffer,
   decompressBuffer,
@@ -105,21 +105,21 @@ export function parseRefs(raw: string | null | undefined): number[] {
 }
 
 export class TextStore {
-  private readonly db: Database.Database;
+  private readonly db: SqliteDatabase;
   private readonly packsDir: string | null;
   private readonly codec: CompressionCodec;
   private readonly hasChunkTables: boolean;
-  private readonly insertChunkStmt: Database.Statement | null = null;
-  private readonly getChunkIdByHashStmt: Database.Statement | null = null;
-  private readonly getChunkByIdStmt: Database.Statement | null = null;
-  private readonly getPackStmt: Database.Statement | null = null;
+  private readonly insertChunkStmt: SqliteStatement | null = null;
+  private readonly getChunkIdByHashStmt: SqliteStatement | null = null;
+  private readonly getChunkByIdStmt: SqliteStatement | null = null;
+  private readonly getPackStmt: SqliteStatement | null = null;
 
   // Bounded LRU cache for decompressed pack frames so browsing adjacent chunks is fast.
   private readonly frameCache = new Map<string, Buffer>();
   private readonly maxCachedFrames = 4;
 
   constructor(
-    db: Database.Database,
+    db: SqliteDatabase,
     opts: { packsDir?: string | null; codec?: CompressionCodec; readonlyMode?: boolean } = {},
   ) {
     this.db = db;

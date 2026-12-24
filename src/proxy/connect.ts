@@ -1,9 +1,10 @@
-import type http from 'node:http';
-import net from 'node:net';
+import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import { isLlmHost, type ProxyConfig } from '../config.js';
 import type { CertManager } from '../tls/ca.js';
+import { evaluateConnectRules } from './rules.js';
+import { openUpstreamTunnel } from './upstream.js';
 
 export function parseConnectTarget(target: string): { host: string; port: number } | null {
   const trimmed = target.trim();
@@ -67,32 +68,58 @@ export function createConnectHandler(
       return;
     }
 
-    if (!isLlmHost(host, config.llmHosts)) {
+    const ruleDecision = evaluateConnectRules(host, config.rules);
+    if (ruleDecision.action === 'reject') {
+      const status = ruleDecision.rule.status;
+      const reason = http.STATUS_CODES[status] || 'Blocked';
+      if (config.verbose) console.log(`[BLOCK]  ${status} ${host}:${port}`);
+      clientSocket.end(`HTTP/1.1 ${status} ${reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+      return;
+    }
+
+    const shouldMitm = ruleDecision.action === 'mitm' || isLlmHost(host, config.llmHosts);
+    if (!shouldMitm) {
       if (config.verbose) console.log(`[TUNNEL] ${host}:${port}`);
-      // Blind TCP tunnel: zero TLS interception, zero inspection
-      const upstream = net.connect(port, host, () => {
+      // Blind TCP tunnel (direct or via upstream proxy): zero TLS interception, zero inspection
+      try {
+        const { socket: upstream, head: upstreamHead } = await openUpstreamTunnel(host, port, config.upstreamProxy);
+        if (clientSocket.destroyed) {
+          upstream.destroy();
+          return;
+        }
+
+        if (activeSockets) {
+          activeSockets.add(upstream);
+          upstream.once('close', () => activeSockets.delete(upstream));
+        }
+
+        upstream.on('error', () => {
+          if (!clientSocket.destroyed) {
+            clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+          }
+        });
+
+        clientSocket.on('close', () => {
+          if (!upstream.destroyed) upstream.destroy();
+        });
+
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (upstreamHead.length > 0) {
+          clientSocket.write(upstreamHead);
+        }
         if (head && head.length > 0) {
           upstream.write(head);
         }
         upstream.pipe(clientSocket);
         clientSocket.pipe(upstream);
-      });
-
-      if (activeSockets) {
-        activeSockets.add(upstream);
-        upstream.once('close', () => activeSockets.delete(upstream));
-      }
-
-      upstream.on('error', () => {
+      } catch (err) {
+        if (config.verbose) {
+          console.error(`[TUNNEL ERR] ${host}:${port} -> ${err instanceof Error ? err.message : String(err)}`);
+        }
         if (!clientSocket.destroyed) {
           clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
         }
-      });
-
-      clientSocket.on('close', () => {
-        if (!upstream.destroyed) upstream.destroy();
-      });
+      }
       return;
     }
 

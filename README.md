@@ -20,6 +20,224 @@ Live filterable request log showing client, provider, model, mode, status, token
 
 ![Heimdall Recent Requests](assets/recent-requests.png)
 
+## New Machine Setup (Step-by-Step)
+
+### Prerequisites
+- **Node.js `>= 22.5.0`** (uses built-in `node:sqlite` on Node `>= 23`, and optional `better-sqlite3` on Node `<= 22`).
+- **Optional (corporate proxy with Kerberos/Negotiate)**: active ticket via `kinit` plus an already-installed `kerberos` package, system `python3` (`gssapi`/`kerberos`), or a custom `upstreamProxy.tokenCommand` script.
+
+### Step 1: Install Heimdall
+
+Pick **one** method:
+
+```bash
+# Option A: Pre-built release branch (fast, no devDependencies)
+npm install git+https://github.com/rushike/heimdall.git#release
+
+# Option B: Release .tgz tarball
+npm install https://<host>/heimdall-<version>.tgz
+
+# Option C: Local source clone (builds and installs globally)
+git clone https://github.com/rushike/heimdall.git
+cd heimdall
+./scripts/install.sh
+```
+
+> **Tip for `npm exec`**: Always put `--` before Heimdall flags so `npm` doesn't consume them:
+> `npm exec heimdall -- start -d --config ~/.heimdall/config.json`
+> After a global install (`npm install -g ...`), omit `--` (`heimdall start -d --config ...`).
+
+### Step 2: Configure `~/.heimdall/config.json`
+
+`postinstall` (and first run) creates `~/.heimdall/config.json` and keeps `~/.heimdall/config.default.json` synced as a reference — user edits are never overwritten.
+
+```bash
+# Inspect current config
+npm exec heimdall -- config list
+
+# Optional: change data directory (proxy.db, packs/, Root CA, PID, log)
+npm exec heimdall -- config dataDir="/path/to/heimdall-data"
+
+# Optional: set upstream corporate proxy with Kerberos/Negotiate auth
+npm exec heimdall -- config upstreamProxy.url="http://proxy.corp.local:8080" upstreamProxy.auth=negotiate
+
+# Optional: load LLM hosts or site restriction/mock rules from JSON files
+npm exec heimdall -- config llmHosts="/path/llmhosts.json"
+npm exec heimdall -- config rules="@/path/rules.json"
+```
+
+### Step 3: Start Heimdall (Foreground or Daemon)
+
+```bash
+# Start in the background (recommended for daily use)
+npm exec heimdall -- start -d
+
+# Check status and logs
+npm exec heimdall -- status
+npm exec heimdall -- logs -n 50
+
+# Restart or stop
+npm exec heimdall -- restart
+npm exec heimdall -- stop
+```
+
+*(Run `npm exec heimdall -- start` without `-d` for foreground mode under `launchd`, `systemd`, or `Ctrl+C`.)*
+
+### Step 4: Trust the Local Root CA (for HTTPS MITM)
+
+Starting Heimdall once generates `ca.crt` and `ca-bundle.pem` inside your `dataDir` (macOS default: `~/Library/Application Support/heimdall`).
+
+- **macOS** (adds to login keychain, no `sudo`):
+  ```bash
+  npm exec heimdall -- trust --macos-keychain
+  ```
+- **Linux (Debian/Ubuntu)**:
+  ```bash
+  sudo cp "<dataDir>/ca.crt" /usr/local/share/ca-certificates/heimdall.crt
+  sudo update-ca-certificates
+  ```
+- **Windows (PowerShell as Admin)**:
+  ```powershell
+  certutil -addstore -f "Root" "<dataDir>\ca.crt"
+  ```
+- **Or per-process (no OS trust change)**: export `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `REQUESTS_CA_BUNDLE` (see Step 5).
+
+### Step 5: Route an LLM Client Through Heimdall
+
+```bash
+# Option A: Wrap a single command automatically
+npm exec heimdall -- run -- <your-command>
+
+# Option B: Export proxy + CA env vars into your shell
+npm exec heimdall -- env --port 8787
+```
+
+*(Zero-TLS alternative: point OpenAI/Anthropic/Gemini SDK base URLs to `http://127.0.0.1:8787/openai/v1`, `/anthropic`, or `/gemini`.)*
+
+### Step 6: Verify Everything Works
+
+1. Open the dashboard at **http://127.0.0.1:8788**.
+2. Send a request from your client and confirm it appears under **Recent Requests**.
+3. Check CLI health/stats:
+   ```bash
+   npm exec heimdall -- status
+   npm exec heimdall -- stats --since 1h --by model
+   ```
+4. *(Optional)* Link conversations and compact storage periodically:
+   ```bash
+   npm exec heimdall -- link-convs
+   npm exec heimdall -- pack
+   ```
+
+---
+
+## Install & CLI Reference
+
+### Option 1: Install pre-built `release` branch (no `devDependencies`)
+
+```bash
+npm install git+https://github.com/rushike/heimdall.git#release
+```
+
+### Option 2: Install from a release `.tgz` tarball
+
+```bash
+npm install https://<host>/heimdall-<version>.tgz
+```
+
+### Option 3: Local source clone
+
+```bash
+git clone https://github.com/rushike/heimdall.git
+cd heimdall
+./scripts/install.sh
+```
+
+> **Note on `npm exec`**: Always pass `--` before Heimdall flags so `npm` forwards them to `heimdall` instead of consuming them:
+>
+> ```bash
+> npm exec heimdall -- start -d --config ~/.heimdall/config.json
+> npm exec heimdall -- status --config ~/.heimdall/config.json
+> npm exec heimdall -- logs -n 50
+> npm exec heimdall -- restart --config ~/.heimdall/config.json
+> npm exec heimdall -- stop --config ~/.heimdall/config.json
+> ```
+>
+> After a global install (`npm install -g ...`), you can omit `--` (`heimdall start -d --config ...`).
+
+### Configuration (`~/.heimdall/config.json`)
+
+On install (`postinstall`) and first run, Heimdall syncs `config.default.json` → `~/.heimdall/config.default.json` and creates `~/.heimdall/config.json` once (never overwriting user edits).
+
+Precedence (highest → lowest): **CLI flags > `HEIMDALL_*` env vars > `~/.heimdall/config.json` > bundled `config.default.json`**.
+
+Runtime data (`proxy.db`, `packs/`, Root CA, `heimdall.pid`, `heimdall.log`) lives in the OS default app-data dir (`~/Library/Application Support/heimdall` on macOS) unless overridden by `dataDir` / `HEIMDALL_DATA_DIR` / `--data-dir`.
+
+#### Updating & Inspecting Config via CLI
+
+Write directly to `~/.heimdall/config.json` (or `--config <path>`):
+
+```bash
+# Set scalars
+npm exec heimdall -- config dataDir="/etc/heimdall"
+npm exec heimdall -- config proxyPort=9090 verbose=true
+
+# Set nested keys using dotted notation (key1.key2)
+npm exec heimdall -- config upstreamProxy.auth=negotiate upstreamProxy.spn="HTTP@proxy.corp.local"
+
+# Load JSON files for array/object keys (replaces the target key value)
+npm exec heimdall -- config llmHosts="/path/llmhosts.json"
+npm exec heimdall -- config rules="@/path/rules.json"
+npm exec heimdall -- config upstreamProxy="/path/upstream.json"
+
+# Clear nullable keys
+npm exec heimdall -- config upstreamProxy=null
+npm exec heimdall -- config dataDir=null
+
+# List all effective config, or inspect a specific (nested) key
+npm exec heimdall -- config list
+npm exec heimdall -- config list upstreamProxy
+npm exec heimdall -- config list upstreamProxy.auth
+npm exec heimdall -- config list llmHosts
+```
+
+- Unknown keys and invalid value types fail fast without modifying `config.json`.
+- For array/object keys (`llmHosts`, `rules`, `upstreamProxy`, `upstreamProxy.bypass`), existing `.json` paths, `@/path/file.json`, and inline JSON are all accepted and **replace** the target key.
+- Writes are atomic (temp file + rename) and preserve all other keys in `config.json`.
+
+### Upstream Proxy (Kerberos / Negotiate) & Site Restriction Rules
+
+Configure in `~/.heimdall/config.json`:
+
+```json
+{
+  "upstreamProxy": {
+    "url": "http://proxy.corp.local:8080",
+    "auth": "negotiate",
+    "spn": "HTTP@proxy.corp.local",
+    "tokenCommand": null,
+    "bypass": ["127.0.0.1", "localhost", "*.internal"]
+  },
+  "rules": [
+    {
+      "match": "telemetry.example.com",
+      "status": 200,
+      "body": { "ok": true }
+    },
+    {
+      "match": "https://api.openai.com/v1/blocked*",
+      "method": "POST",
+      "status": 403,
+      "body": { "error": "Blocked by Heimdall" }
+    }
+  ]
+}
+```
+
+- **Kerberos without native `kerberos` addon**: `scripts/kerberos-token.mjs` tries any already-installed `kerberos` package or system `python3` (`gssapi` / `kerberos`), or you can point `upstreamProxy.tokenCommand` (or `HEIMDALL_UPSTREAM_TOKEN_CMD`) to a custom script accepting `[spn, challengeBase64]` and printing the base64 token to stdout.
+- **SQLite compatibility across Node versions**: `better-sqlite3` is an `optionalDependency`. On **Node ≤ 22**, Heimdall prefers `better-sqlite3` (falling back to `node:sqlite`). On **Node ≥ 23 (23–26+)**, Heimdall uses built-in `node:sqlite` (`DatabaseSync`) directly with zero native compilation.
+- **Publishing a release**: Run `node scripts/build-release.mjs --pack --stage-branch` to generate `dist-release/heimdall-<version>.tgz` and a clean `release-stage/` directory (only `dist/`, trimmed `package.json` without `devDependencies`/`prepare`, `config.default.json`, `scripts/`, `README.md`, `LICENSE`).
+
 ## Build & Test
 
 Run standalone from the repository root (builds both backend `tsc` and the Svelte 5 + Tailwind v4 + tree-shaken Chart.js dashboard via Vite into `dist/ui/public/`):
@@ -58,12 +276,24 @@ Optional environment variables:
 
 | Env Var | Default | Purpose |
 | :--- | :--- | :--- |
-| `HEIMDALL_HOST` | `127.0.0.1` | Proxy bind host (`0.0.0.0` for LAN) |
-| `HEIMDALL_UI_HOST` | `127.0.0.1` | Dashboard bind host (`0.0.0.0` for LAN) |
-| `HEIMDALL_DATA_DIR` | macOS `~/Library/Application Support/heimdall` | Directory for CA cert/key, CA bundle, `packs/`, and `proxy.db` |
-| `CAPTURE_BODIES` | `true` | Persist raw request/response bodies to `text_chunks`/`.pack` (`--no-capture-bodies` to disable) |
-| `CDC_THRESHOLD_BYTES` | `16384` | FastCDC split threshold for request message elements (and non-JSON fallbacks) |
-| `RESPONSE_CDC_THRESHOLD_BYTES` | `16384` | FastCDC split threshold for raw response bodies (`< threshold` stored as 1 compressed chunk) |
+| `HEIMDALL_CONFIG_DIR` | `~/.heimdall` | Directory containing `config.json` and `config.default.json` |
+| `HEIMDALL_CONFIG` | `~/.heimdall/config.json` | Explicit path to `config.json` |
+| `HEIMDALL_PORT` | `8787` | Proxy listener port |
+| `HEIMDALL_UI_PORT` | `8788` | Dashboard listener port |
+| `HEIMDALL_HOST` | `127.0.0.1` | Bind host (`0.0.0.0` for LAN) |
+| `HEIMDALL_DATA_DIR` | macOS `~/Library/Application Support/heimdall` | Directory for CA cert/key, CA bundle, `packs/`, `proxy.db`, `heimdall.pid`, and `heimdall.log` |
+| `HEIMDALL_CAPTURE_BODIES` | `true` | Persist raw request/response bodies to `text_chunks`/`.pack` (`--no-capture-bodies` to disable) |
+| `HEIMDALL_CDC_THRESHOLD_BYTES` | `16384` | FastCDC split threshold for request message elements (and non-JSON fallbacks) |
+| `HEIMDALL_RESPONSE_CDC_THRESHOLD_BYTES` | `16384` | FastCDC split threshold for raw response bodies (`< threshold` stored as 1 compressed chunk) |
+| `HEIMDALL_MAX_INSPECT_BYTES` | `52428800` | Per-body inspection cap (50 MB) |
+| `HEIMDALL_VERBOSE` | `false` | Log tunnels, MITM handshakes, mocks/blocks, and tracked requests |
+| `HEIMDALL_LLM_HOSTS` | *(bundled list)* | Comma-separated host patterns merged with `llmHosts` |
+| `HEIMDALL_UPSTREAM_PROXY` | — | Upstream HTTP proxy URL |
+| `HEIMDALL_UPSTREAM_AUTH` | `none` | Upstream auth mode: `none \| basic \| negotiate \| auto` |
+| `HEIMDALL_UPSTREAM_SPN` | `HTTP@<proxyHost>` | Kerberos SPN override |
+| `HEIMDALL_UPSTREAM_TOKEN_CMD` | — | Custom token wrapper command `[spn, challengeBase64]` |
+| `HEIMDALL_NO_PROXY` | — | Comma-separated bypass patterns merged with `upstreamProxy.bypass` |
+| `HEIMDALL_RULES_FILE` | — | Path to JSON file containing `MockRule[]` |
 
 First-time Root CA trust on macOS:
 
@@ -107,7 +337,7 @@ rsync -avz package.json "$REMOTE:$APP_DIR/package.json" && \
 ssh "$REMOTE" 'sudo systemctl restart heimdall.service'
 ```
 
-*(Frontend deps like Svelte 5, Tailwind v4, Vite, and Chart.js are `devDependencies` bundled into `dist/ui/public/` — only `better-sqlite3`, `commander`, and `node-forge` are needed at runtime on the Pi.)*
+*(Frontend deps like Svelte 5, Tailwind v4, Vite, and Chart.js are `devDependencies` bundled into `dist/ui/public/` — only pure-JS `commander` and `node-forge` are required at runtime on Node `>= 23`, with `better-sqlite3` as an `optionalDependency` for Node `<= 22`.)*
 
 ## Architecture & Dashboard UI Decisions
 
@@ -132,7 +362,7 @@ Dashboard Server (:8788)
    ├── /api/requests                 → metadata list (fast, no bodies)
    ├── /api/requests/:id             → reconstructed bodies & prompts
    ├── /api/requests/:id/context     → on-demand getEntireContext()
-   └── /api/events (SSE)             → debounced live dashboard refresh
+   └── /api/stream (SSE)             → debounced live dashboard refresh
    ▼
 Offline CLI Jobs (run manually or via cron)
    ├── link-convs  → deterministic UUIDv7 conv_id via trimmed request_refs prefix

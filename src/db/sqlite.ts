@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import Database from 'better-sqlite3';
+import { openSqliteDatabase, type SqliteDatabase } from './driver.js';
 import type { TrackedEvent } from '../parsers/types.js';
 import {
   TextStore,
@@ -106,7 +106,7 @@ function toBuffer(input: Buffer | string | null | undefined): Buffer | null {
 }
 
 export class HeimdallDB {
-  private readonly db: Database.Database;
+  private readonly db: SqliteDatabase;
   private readonly textStore: TextStore;
   private readonly cdcThresholdBytes: number;
   private readonly responseCdcThresholdBytes: number;
@@ -129,7 +129,7 @@ export class HeimdallDB {
     if (!readonlyMode && dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
-    this.db = new Database(dbPath, readonlyMode ? { readonly: true } : undefined);
+    this.db = openSqliteDatabase(dbPath, { readonly: readonlyMode });
     this.db.pragma('busy_timeout = 5000');
 
     const packsDir =

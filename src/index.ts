@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { loadConfig, type ProxyConfig } from './config.js';
+import { loadConfig, type LoadConfigOptions, type ProxyConfig } from './config.js';
 import { HeimdallDB } from './db/sqlite.js';
 import {
   createDefaultRegistry,
@@ -21,8 +21,9 @@ export interface ProxyRuntime {
 export async function startHeimdall(
   overrides: Partial<ProxyConfig> = {},
   registry: TokenNormalizerRegistry = createDefaultRegistry(),
+  configOptions: LoadConfigOptions = {},
 ): Promise<ProxyRuntime> {
-  const config = loadConfig(overrides);
+  const config = loadConfig(overrides, configOptions);
   const dbPath = path.join(config.dataDir, 'proxy.db');
   const db = new HeimdallDB(dbPath, false, {
     cdcThresholdBytes: config.cdcThresholdBytes,
@@ -73,5 +74,7 @@ export * from './parsers/index.js';
 export * from './proxy/server.js';
 export * from './proxy/connect.js';
 export * from './proxy/forward.js';
+export * from './proxy/rules.js';
+export * from './proxy/upstream.js';
 export * from './tls/ca.js';
 export * from './ui/server.js';

@@ -3,6 +3,18 @@ import https from 'node:https';
 import { PassThrough } from 'node:stream';
 import zlib from 'node:zlib';
 import type { ProxyConfig } from '../config.js';
+import { matchMockRule, serializeMockResponse } from './rules.js';
+import {
+  buildBasicAuthHeader,
+  createUpstreamHttpsAgent,
+  defaultNegotiateFactory,
+  getInitialProxyAuthHeader,
+  parseAuthenticateHeader,
+  parseProxyUrl,
+  resolveAuthMode,
+  shouldBypassUpstream,
+  type NegotiateSession,
+} from './upstream.js';
 
 export type RoutingMode = 'reverse' | 'mitm' | 'forward';
 
@@ -152,6 +164,21 @@ function maybeDecompressBuffer(buf: Buffer, contentEncoding: string | string[] |
   return buf;
 }
 
+const cachedAgents = new WeakMap<object, https.Agent>();
+
+function getHttpsAgent(config: ProxyConfig, targetHostname: string): https.Agent | undefined {
+  const upstream = config.upstreamProxy;
+  if (!upstream || shouldBypassUpstream(targetHostname, upstream)) {
+    return undefined;
+  }
+  let agent = cachedAgents.get(upstream);
+  if (!agent) {
+    agent = createUpstreamHttpsAgent(upstream);
+    cachedAgents.set(upstream, agent);
+  }
+  return agent;
+}
+
 export function handleHttpRequest(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -172,41 +199,31 @@ export function handleHttpRequest(
     return;
   }
 
+  // Check site/URL restriction & mock response map before sending anything out
+  const matchedRule = matchMockRule(targetUrl, req.method || 'GET', ctx.config.rules);
+  if (matchedRule) {
+    const mock = serializeMockResponse(matchedRule);
+    if (ctx.config.verbose) {
+      console.log(`[MOCK]   ${mock.status} ${req.method || 'GET'} ${targetUrl.toString()}`);
+    }
+    req.resume();
+    res.writeHead(mock.status, mock.headers);
+    res.end(mock.body);
+    return;
+  }
+
   const maxInspect = ctx.config.maxInspectBytes;
   const reqChunks: Buffer[] = [];
   let reqCollected = 0;
   let reqBytes = 0;
   let reqTruncated = false;
 
-  req.on('data', (chunk: Buffer) => {
-    reqBytes += chunk.length;
-    if (reqCollected < maxInspect) {
-      const remaining = maxInspect - reqCollected;
-      const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
-      reqChunks.push(slice);
-      reqCollected += slice.length;
-      if (chunk.length > remaining) {
-        reqTruncated = true;
-      }
-    } else {
-      reqTruncated = true;
-    }
-  });
-
   const isHttps = targetUrl.protocol === 'https:';
-  const transport = isHttps ? https : http;
+  const upstreamProxy = ctx.config.upstreamProxy;
+  const useUpstreamForHttp = !isHttps && upstreamProxy && !shouldBypassUpstream(targetUrl.hostname, upstreamProxy);
   const upstreamHeaders = buildUpstreamHeaders(req.headers, targetUrl);
 
-  const upstreamReq = transport.request(
-    {
-      protocol: targetUrl.protocol,
-      hostname: targetUrl.hostname,
-      port: targetUrl.port || (isHttps ? 443 : 80),
-      path: targetUrl.pathname + targetUrl.search,
-      method: req.method || 'GET',
-      headers: upstreamHeaders,
-    },
-    (upstreamRes) => {
+  const attachUpstreamResponse = (upstreamRes: http.IncomingMessage) => {
       let firstByteTime: number | null = null;
       let resBytes = 0;
 
@@ -333,10 +350,9 @@ export function handleHttpRequest(
       });
 
       upstreamRes.pipe(res);
-    },
-  );
+  };
 
-  upstreamReq.on('error', (err) => {
+  const handleUpstreamError = (err: Error) => {
     if (!res.headersSent) {
       res.writeHead(502, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ error: 'Upstream connection failed', detail: err.message }));
@@ -370,7 +386,122 @@ export function handleHttpRequest(
         // Fail-open
       }
     }
+  };
+
+  // Plain HTTP via upstream proxy: buffer request body so 407 auth challenges can be retried cleanly
+  if (useUpstreamForHttp && upstreamProxy) {
+    req.on('data', (chunk: Buffer) => {
+      reqBytes += chunk.length;
+      if (reqCollected < maxInspect) {
+        const remaining = maxInspect - reqCollected;
+        const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+        reqChunks.push(slice);
+        reqCollected += slice.length;
+        if (chunk.length > remaining) reqTruncated = true;
+      } else {
+        reqTruncated = true;
+      }
+    });
+
+    req.on('end', () => {
+      const proxyUrl = parseProxyUrl(upstreamProxy);
+      const authMode = resolveAuthMode(upstreamProxy);
+      const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
+      const bodyBuf = Buffer.concat(reqChunks);
+
+      const sendWithAuth = (
+        proxyAuthHeader: string | null,
+        session: NegotiateSession | null,
+        attempt: number,
+      ) => {
+        const headers: http.OutgoingHttpHeaders = { ...upstreamHeaders };
+        if (proxyAuthHeader) {
+          headers['proxy-authorization'] = proxyAuthHeader;
+        }
+        const upstreamReq = proxyTransport.request(
+          {
+            protocol: proxyUrl.protocol,
+            hostname: proxyUrl.hostname,
+            port: Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80),
+            path: targetUrl.toString(),
+            method: req.method || 'GET',
+            headers,
+          },
+          (upstreamRes) => {
+            if (upstreamRes.statusCode === 407 && attempt < 2) {
+              const authInfo = parseAuthenticateHeader(upstreamRes.headers['proxy-authenticate']);
+              upstreamRes.resume();
+              if (authInfo.hasNegotiate && (authMode === 'negotiate' || authMode === 'auto')) {
+                const sessionPromise = session
+                  ? Promise.resolve(session)
+                  : defaultNegotiateFactory(proxyUrl.hostname, upstreamProxy.spn, upstreamProxy.tokenCommand);
+                sessionPromise
+                  .then((s) => s.step(authInfo.negotiateToken ?? '').then((tok) => ({ s, tok })))
+                  .then(({ s, tok }) => sendWithAuth(`Negotiate ${tok}`, s, attempt + 1))
+                  .catch((err) => handleUpstreamError(err instanceof Error ? err : new Error(String(err))));
+                return;
+              }
+              if (authInfo.hasBasic && (authMode === 'basic' || authMode === 'auto')) {
+                const basic = buildBasicAuthHeader(upstreamProxy);
+                if (basic) {
+                  sendWithAuth(basic, null, attempt + 1);
+                  return;
+                }
+              }
+            }
+            attachUpstreamResponse(upstreamRes);
+          },
+        );
+        upstreamReq.on('error', handleUpstreamError);
+        res.on('close', () => {
+          if (!upstreamReq.destroyed && !res.writableFinished) {
+            upstreamReq.destroy();
+          }
+        });
+        if (bodyBuf.length > 0) upstreamReq.write(bodyBuf);
+        upstreamReq.end();
+      };
+
+      getInitialProxyAuthHeader(upstreamProxy)
+        .then(({ header, session }) => sendWithAuth(header, session, 0))
+        .catch((err) => handleUpstreamError(err instanceof Error ? err : new Error(String(err))));
+    });
+    return;
+  }
+
+  // Standard direct or HTTPS-over-upstream-CONNECT path
+  req.on('data', (chunk: Buffer) => {
+    reqBytes += chunk.length;
+    if (reqCollected < maxInspect) {
+      const remaining = maxInspect - reqCollected;
+      const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
+      reqChunks.push(slice);
+      reqCollected += slice.length;
+      if (chunk.length > remaining) {
+        reqTruncated = true;
+      }
+    } else {
+      reqTruncated = true;
+    }
   });
+
+  const transport = isHttps ? https : http;
+  const agent = isHttps ? getHttpsAgent(ctx.config, targetUrl.hostname) : undefined;
+
+  const upstreamReq = transport.request(
+    {
+      protocol: targetUrl.protocol,
+      hostname: targetUrl.hostname,
+      port: targetUrl.port || (isHttps ? 443 : 80),
+      path: targetUrl.pathname + targetUrl.search,
+      method: req.method || 'GET',
+      headers: upstreamHeaders,
+      agent,
+    },
+    attachUpstreamResponse,
+  );
+
+  upstreamReq.on('error', handleUpstreamError);
 
   res.on('close', () => {
     if (!upstreamReq.destroyed && !res.writableFinished) {

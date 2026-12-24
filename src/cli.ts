@@ -1,9 +1,29 @@
 #!/usr/bin/env node
 import { spawn, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
-import { loadConfig } from './config.js';
+import {
+  applyConfigAssignments,
+  ensureConfigFiles,
+  getConfigDir,
+  getConfigValueByPath,
+  getDefaultConfigPath,
+  loadConfig,
+  type ProxyConfig,
+  type UpstreamAuthMode,
+} from './config.js';
+import {
+  getDaemonStatus,
+  getLogFilePath,
+  readLogTail,
+  removePidFile,
+  startDaemonProcess,
+  stopDaemon,
+  writePidFile,
+} from './daemon.js';
 import { HeimdallDB } from './db/sqlite.js';
 import { linkConversations } from './etl/link-convs.js';
 import { startHeimdall } from './index.js';
@@ -28,34 +48,306 @@ program
   .description('Universal, fail-open Token & Metadata Tracking Proxy for LLM APIs')
   .version('0.1.0');
 
+function buildStartArgsFromOpts(opts: Record<string, unknown>): string[] {
+  const args: string[] = ['start'];
+  if (opts.config) args.push('--config', String(opts.config));
+  if (opts.port !== undefined) args.push('--port', String(opts.port));
+  if (opts.uiPort !== undefined) args.push('--ui-port', String(opts.uiPort));
+  if (opts.host !== undefined) args.push('--host', String(opts.host));
+  if (opts.dataDir !== undefined) args.push('--data-dir', String(opts.dataDir));
+  if (opts.captureBodies === true) args.push('--capture-bodies');
+  if (opts.captureBodies === false) args.push('--no-capture-bodies');
+  if (opts.upstreamProxy !== undefined) args.push('--upstream-proxy', String(opts.upstreamProxy));
+  if (opts.upstreamAuth !== undefined) args.push('--upstream-auth', String(opts.upstreamAuth));
+  if (opts.rulesFile !== undefined) args.push('--rules-file', String(opts.rulesFile));
+  if (opts.verbose) args.push('--verbose');
+  return args;
+}
+
+function resolveStartInputs(opts: Record<string, unknown>) {
+  const overrides: Partial<ProxyConfig> = {};
+  if (opts.port !== undefined) overrides.proxyPort = Number(opts.port);
+  if (opts.uiPort !== undefined) overrides.uiPort = Number(opts.uiPort);
+  if (opts.host !== undefined) overrides.host = String(opts.host);
+  if (opts.dataDir !== undefined) overrides.dataDir = String(opts.dataDir);
+  if (opts.captureBodies !== undefined) overrides.captureBodies = Boolean(opts.captureBodies);
+  if (opts.verbose !== undefined) overrides.verbose = Boolean(opts.verbose);
+
+  const configOptions = {
+    configPath: opts.config ? String(opts.config) : undefined,
+    rulesFile: opts.rulesFile ? String(opts.rulesFile) : undefined,
+  };
+
+  if (opts.upstreamProxy !== undefined || opts.upstreamAuth !== undefined) {
+    const base = loadConfig({}, configOptions);
+    const url = opts.upstreamProxy !== undefined ? String(opts.upstreamProxy) : (base.upstreamProxy?.url ?? '');
+    if (url) {
+      overrides.upstreamProxy = {
+        ...(base.upstreamProxy ?? { url }),
+        url,
+        auth: opts.upstreamAuth !== undefined ? (String(opts.upstreamAuth) as UpstreamAuthMode) : base.upstreamProxy?.auth,
+      };
+    }
+  }
+
+  return { overrides, configOptions };
+}
+
+function addStartOptions(cmd: Command): Command {
+  return cmd
+    .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+    .option('-p, --port <number>', 'Proxy listener port')
+    .option('--ui-port <number>', 'Web dashboard port')
+    .option('--host <host>', 'Listener bind host')
+    .option('--data-dir <path>', 'Data directory for proxy.db, .pack files, and Root CA')
+    .option('--capture-bodies', 'Persist raw request/response bodies to chunk store')
+    .option('--no-capture-bodies', 'Disable persisting raw request/response bodies')
+    .option('--upstream-proxy <url>', 'Upstream HTTP proxy URL to forward outbound traffic through')
+    .option('--upstream-auth <mode>', 'Upstream proxy auth mode: none | basic | negotiate | auto')
+    .option('--rules-file <path>', 'Path to JSON file containing site restriction / mock rules')
+    .option('-v, --verbose', 'Log CONNECT tunnels, MITM handshakes, mocks/blocks, and tracked requests');
+}
+
+const currentScriptPath = fileURLToPath(import.meta.url);
+
+addStartOptions(
+  program
+    .command('start')
+    .description('Start the proxy server and web dashboard')
+    .option('-d, --daemon', 'Run in the background and write PID/log files to dataDir', false),
+).action(async (opts) => {
+  const { overrides, configOptions } = resolveStartInputs(opts);
+
+  if (opts.daemon) {
+    const resolved = loadConfig(overrides, configOptions);
+    try {
+      const started = await startDaemonProcess({
+        dataDir: resolved.dataDir,
+        scriptPath: currentScriptPath,
+        args: buildStartArgsFromOpts(opts),
+      });
+      console.log(`heimdall started in background (PID ${started.pid})`);
+      console.log(`Proxy:                  http://${resolved.host}:${resolved.proxyPort}`);
+      console.log(`Dashboard:              http://${resolved.host}:${resolved.uiPort}`);
+      console.log(`PID file:               ${started.pidFile}`);
+      console.log(`Log file:               ${started.logFile}`);
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+    return;
+  }
+
+  const runtime = await startHeimdall(overrides, undefined, configOptions);
+  writePidFile(runtime.config.dataDir, process.pid);
+
+  console.log(`heimdall listening on http://${runtime.config.host}:${runtime.proxy.port}`);
+  console.log(`dashboard listening on  http://${runtime.config.host}:${runtime.ui.port}`);
+  console.log(`Config file:            ${configOptions.configPath || getDefaultConfigPath()}`);
+  console.log(`Root CA cert:           ${runtime.proxy.ca.certPath}`);
+  console.log(`CA bundle (non-Node):   ${runtime.proxy.ca.bundlePath}`);
+  console.log(`SQLite DB:              ${path.join(runtime.config.dataDir, 'proxy.db')}`);
+  if (runtime.config.upstreamProxy?.url) {
+    console.log(
+      `Upstream proxy:         ${runtime.config.upstreamProxy.url} (auth=${runtime.config.upstreamProxy.auth ?? 'none'})`,
+    );
+  }
+  if (runtime.config.rules && runtime.config.rules.length > 0) {
+    console.log(`Mock/block rules:       ${runtime.config.rules.length} configured`);
+  }
+
+  const shutdown = async () => {
+    removePidFile(runtime.config.dataDir, process.pid);
+    await runtime.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+});
+
 program
-  .command('start')
-  .description('Start the proxy server and web dashboard')
-  .option('-p, --port <number>', 'Proxy listener port', '8787')
-  .option('--ui-port <number>', 'Web dashboard port', '8788')
-  .option('--capture-bodies', 'Persist raw request/response bodies to chunk store (default: true)', true)
-  .option('--no-capture-bodies', 'Disable persisting raw request/response bodies')
-  .option('-v, --verbose', 'Log CONNECT tunnels, MITM handshakes, and tracked requests', false)
+  .command('stop')
+  .description('Stop a running heimdall daemon')
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .option('--data-dir <path>', 'Data directory containing heimdall.pid')
   .action(async (opts) => {
-    const runtime = await startHeimdall({
-      proxyPort: Number(opts.port),
-      uiPort: Number(opts.uiPort),
-      captureBodies: Boolean(opts.captureBodies),
-      verbose: Boolean(opts.verbose),
-    });
+    const cfg = loadConfig(
+      opts.dataDir ? { dataDir: String(opts.dataDir) } : {},
+      { configPath: opts.config ? String(opts.config) : undefined },
+    );
+    const result = await stopDaemon(cfg.dataDir);
+    if (!result.stopped) {
+      console.log(`heimdall is not running (checked ${path.join(cfg.dataDir, 'heimdall.pid')})`);
+      return;
+    }
+    console.log(`heimdall stopped (PID ${result.pid}${result.forced ? ', forced SIGKILL' : ''})`);
+  });
 
-    console.log(`heimdall listening on http://${runtime.config.host}:${runtime.proxy.port}`);
-    console.log(`dashboard listening on  http://${runtime.config.host}:${runtime.ui.port}`);
-    console.log(`Root CA cert:           ${runtime.proxy.ca.certPath}`);
-    console.log(`CA bundle (non-Node):   ${runtime.proxy.ca.bundlePath}`);
-    console.log(`SQLite DB:              ${path.join(runtime.config.dataDir, 'proxy.db')}`);
+addStartOptions(
+  program
+    .command('restart')
+    .description('Stop (if running) and restart heimdall in the background'),
+).action(async (opts) => {
+  const { overrides, configOptions } = resolveStartInputs(opts);
+  const resolved = loadConfig(overrides, configOptions);
+  const stopResult = await stopDaemon(resolved.dataDir);
+  if (stopResult.stopped) {
+    console.log(`Stopped previous heimdall instance (PID ${stopResult.pid})`);
+  }
+  const started = await startDaemonProcess({
+    dataDir: resolved.dataDir,
+    scriptPath: currentScriptPath,
+    args: buildStartArgsFromOpts(opts),
+  });
+  console.log(`heimdall restarted (PID ${started.pid})`);
+  console.log(`Proxy:                  http://${resolved.host}:${resolved.proxyPort}`);
+  console.log(`Dashboard:              http://${resolved.host}:${resolved.uiPort}`);
+  console.log(`Log file:               ${started.logFile}`);
+});
 
-    const shutdown = async () => {
-      await runtime.close();
-      process.exit(0);
-    };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+program
+  .command('status')
+  .description('Check whether heimdall is running')
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .option('--data-dir <path>', 'Data directory containing heimdall.pid')
+  .action((opts) => {
+    const configPath = opts.config ? String(opts.config) : undefined;
+    const cfg = loadConfig(opts.dataDir ? { dataDir: String(opts.dataDir) } : {}, { configPath });
+    const status = getDaemonStatus(cfg.dataDir);
+    if (status.running) {
+      console.log(`heimdall is running (PID ${status.pid})`);
+    } else {
+      console.log('heimdall is not running');
+    }
+    console.log(`Proxy URL:              http://${cfg.host}:${cfg.proxyPort}`);
+    console.log(`Dashboard URL:          http://${cfg.host}:${cfg.uiPort}`);
+    console.log(`Config file:            ${configPath || getDefaultConfigPath()}`);
+    console.log(`Data dir:               ${cfg.dataDir}`);
+    console.log(`Log file:               ${status.logFile}`);
+    if (!status.running) {
+      process.exit(1);
+    }
+  });
+
+program
+  .command('logs')
+  .description('Show recent lines from heimdall.log')
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .option('--data-dir <path>', 'Data directory containing heimdall.log')
+  .option('-n, --lines <number>', 'Number of lines to show', '50')
+  .option('-f, --follow', 'Follow log output as new lines are appended', false)
+  .action((opts) => {
+    const cfg = loadConfig(
+      opts.dataDir ? { dataDir: String(opts.dataDir) } : {},
+      { configPath: opts.config ? String(opts.config) : undefined },
+    );
+    const logFile = getLogFilePath(cfg.dataDir);
+    const tail = readLogTail(cfg.dataDir, Number(opts.lines) || 50);
+    if (tail) {
+      console.log(tail);
+    } else if (!fs.existsSync(logFile)) {
+      console.log(`No log file found at ${logFile}`);
+      if (!opts.follow) return;
+    }
+
+    if (opts.follow) {
+      let offset = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+      fs.watchFile(logFile, { interval: 250 }, () => {
+        try {
+          const stat = fs.statSync(logFile);
+          if (stat.size < offset) offset = 0;
+          if (stat.size > offset) {
+            const fd = fs.openSync(logFile, 'r');
+            const len = stat.size - offset;
+            const buf = Buffer.alloc(len);
+            fs.readSync(fd, buf, 0, len, offset);
+            fs.closeSync(fd);
+            offset = stat.size;
+            process.stdout.write(buf.toString('utf8'));
+          }
+        } catch {
+          // Ignore transient read errors while rotating/creating
+        }
+      });
+    }
+  });
+
+program
+  .command('config')
+  .description('Print config, list a nested key, initialize defaults, or update config.json via key=value')
+  .argument('[args...]', 'Use "list [key]" or one or more "key=value" assignments')
+  .option('--init', 'Refresh config.default.json and create config.json if missing', false)
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .action((args: string[], opts) => {
+    const explicitPath = opts.config ? String(opts.config) : undefined;
+    const configPath = explicitPath || getDefaultConfigPath();
+
+    if (opts.init) {
+      const res = ensureConfigFiles();
+      console.log(`Config dir:             ${res.configDir}`);
+      console.log(`Default reference:      ${res.defaultPath}`);
+      console.log(`User config:            ${res.configPath}${res.createdConfig ? ' (created)' : ' (preserved)'}`);
+      return;
+    }
+
+    // `heimdall config list [key1.key2]`
+    if (args.length > 0 && args[0] === 'list') {
+      const effective = loadConfig({}, { configPath: explicitPath });
+      const key = args[1];
+      if (!key) {
+        console.log(JSON.stringify(effective, null, 2));
+        return;
+      }
+      let lookup = getConfigValueByPath(effective, key);
+      if (!lookup.found && fs.existsSync(configPath)) {
+        try {
+          const rawFile = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+          lookup = getConfigValueByPath(rawFile, key);
+        } catch {
+          // Ignore malformed JSON fallback
+        }
+      }
+      if (!lookup.found) {
+        console.error(`Config key not found: ${key}`);
+        process.exit(1);
+      }
+      if (lookup.value === null) {
+        console.log('null');
+      } else if (typeof lookup.value === 'object') {
+        console.log(JSON.stringify(lookup.value, null, 2));
+      } else {
+        console.log(String(lookup.value));
+      }
+      return;
+    }
+
+    // `heimdall config key=value [key2=value2 ...]`
+    if (args.length > 0) {
+      try {
+        const res = applyConfigAssignments(configPath, args, {
+          isDefaultPath: !explicitPath && !process.env.HEIMDALL_CONFIG,
+        });
+        console.log(`Updated ${res.configPath}: ${res.updatedKeys.join(', ')}`);
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+      return;
+    }
+
+    // `heimdall config` (no args)
+    const effective = loadConfig({}, { configPath: explicitPath });
+    console.log(
+      JSON.stringify(
+        {
+          configDir: getConfigDir(),
+          configPath,
+          effective,
+        },
+        null,
+        2,
+      ),
+    );
   });
 
 program

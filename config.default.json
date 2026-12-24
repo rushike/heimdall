@@ -1,0 +1,29 @@
+{
+  "proxyPort": 8787,
+  "uiPort": 8788,
+  "host": "127.0.0.1",
+  "dataDir": null,
+  "captureBodies": true,
+  "cdcThresholdBytes": 16384,
+  "responseCdcThresholdBytes": 16384,
+  "maxInspectBytes": 52428800,
+  "verbose": false,
+  "llmHosts": [
+    "api.openai.com",
+    "api.anthropic.com",
+    "generativelanguage.googleapis.com",
+    "*-aiplatform.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "*-cloudcode-pa.googleapis.com",
+    "openrouter.ai",
+    "api.githubcopilot.com",
+    "*.githubcopilot.com",
+    "copilot-proxy.githubusercontent.com",
+    "api.groq.com",
+    "api.together.xyz",
+    "api.mistral.ai",
+    "api.deepseek.com"
+  ],
+  "upstreamProxy": null,
+  "rules": []
+}
