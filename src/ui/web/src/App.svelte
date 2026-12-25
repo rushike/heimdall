@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import GroupTable from './components/GroupTable.svelte';
+  import RecentRequestsTable from './components/RecentRequestsTable.svelte';
   import RequestDrawer from './components/RequestDrawer.svelte';
   import UsageChart from './components/UsageChart.svelte';
   import { fmt, formatSecLabel, parseDurationSec } from './lib/format';
@@ -298,65 +299,13 @@
     <GroupTable title="By Conversation (Reqs > 2)" rows={byConvFiltered} shortenIds pageSize={10} />
   </section>
 
-  <section class="ti-card p-4">
-    <div class="flex flex-wrap items-center gap-2.5 mb-3">
-      <strong class="text-sm mr-1">Recent Requests</strong>
-      <input bind:value={filterProvider} placeholder="Filter provider..." class="ti-control px-2.5 py-1 text-xs" />
-      <input bind:value={filterModel} placeholder="Filter model..." class="ti-control px-2.5 py-1 text-xs" />
-      <input bind:value={filterClient} placeholder="Filter client..." class="ti-control px-2.5 py-1 text-xs" />
-    </div>
-
-    <div class="overflow-x-auto">
-      <table class="w-full border-collapse text-xs">
-        <thead>
-          <tr style="color: var(--muted); border-bottom: 1px solid var(--border);">
-            <th class="text-left font-medium py-2 px-2">Time</th>
-            <th class="text-left font-medium py-2 px-2">Client</th>
-            <th class="text-left font-medium py-2 px-2">Provider</th>
-            <th class="text-left font-medium py-2 px-2">Model</th>
-            <th class="text-left font-medium py-2 px-2">Conv ID</th>
-            <th class="text-left font-medium py-2 px-2">Tag</th>
-            <th class="text-left font-medium py-2 px-2">Mode</th>
-            <th class="text-left font-medium py-2 px-2">Status</th>
-            <th class="text-right font-medium py-2 px-2">In</th>
-            <th class="text-right font-medium py-2 px-2">Out</th>
-            <th class="text-right font-medium py-2 px-2">Cache</th>
-            <th class="text-right font-medium py-2 px-2">Ctx Msgs</th>
-            <th class="text-right font-medium py-2 px-2">TTFT</th>
-            <th class="text-right font-medium py-2 px-2">Latency</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each requests as r (r.id)}
-            <tr
-              class="border-b cursor-pointer transition-colors"
-              style="border-color: var(--border);"
-              onmouseenter={(e) => ((e.currentTarget as HTMLElement).style.background = 'var(--surface-2)')}
-              onmouseleave={(e) => ((e.currentTarget as HTMLElement).style.background = 'transparent')}
-              onclick={() => (selectedId = r.id)}
-            >
-              <td class="py-1.5 px-2 font-mono-num whitespace-nowrap">{new Date(r.timestamp).toLocaleTimeString()}</td>
-              <td class="py-1.5 px-2 font-mono-num">{r.client_hint}</td>
-              <td class="py-1.5 px-2 font-mono-num">{r.provider}</td>
-              <td class="py-1.5 px-2 font-mono-num">{r.model || '—'}</td>
-              <td class="py-1.5 px-2 font-mono-num" title={r.conv_id || ''}>{r.conv_id ? r.conv_id.slice(0, 8) : '—'}</td>
-              <td class="py-1.5 px-2 font-mono-num">{r.conv_tag || '—'}</td>
-              <td class="py-1.5 px-2 font-mono-num">{r.routing_mode}</td>
-              <td class="py-1.5 px-2 font-mono-num" style="color: {r.status_code >= 400 ? 'var(--red)' : 'var(--green)'};">
-                {r.status_code}
-              </td>
-              <td class="py-1.5 px-2 text-right font-mono-num">{fmt(r.input_tokens)}</td>
-              <td class="py-1.5 px-2 text-right font-mono-num">{fmt(r.output_tokens)}</td>
-              <td class="py-1.5 px-2 text-right font-mono-num">{fmt(r.cache_read_tokens)}</td>
-              <td class="py-1.5 px-2 text-right font-mono-num">{fmt(r.context_messages_count)}</td>
-              <td class="py-1.5 px-2 text-right font-mono-num">{r.ttft_ms != null ? `${r.ttft_ms}ms` : '—'}</td>
-              <td class="py-1.5 px-2 text-right font-mono-num">{r.latency_ms}ms</td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  </section>
+  <RecentRequestsTable
+    {requests}
+    bind:filterProvider
+    bind:filterModel
+    bind:filterClient
+    onSelect={(id) => (selectedId = id)}
+  />
 
   <RequestDrawer requestId={selectedId} onClose={() => (selectedId = null)} />
 </div>
