@@ -31,6 +31,7 @@ export async function startHeimdall(
   });
   const ui = await startUiServer(config, db);
 
+  let loggedTrackingError = false;
   const proxy = await startProxyServer(config, (exchange) => {
     try {
       const event: TrackedEvent = registry.normalize(exchange);
@@ -49,8 +50,14 @@ export async function startHeimdall(
           `[TRACK]  ${event.provider} ${event.model ?? '(unknown)'} status=${event.status_code} in=${event.input_tokens ?? '-'} out=${event.output_tokens ?? '-'}`,
         );
       }
-    } catch {
-      // Fail-open: never allow tracking/DB errors to interfere with proxied traffic
+    } catch (err) {
+      // Fail-open: never allow tracking/DB errors to interfere with proxied traffic,
+      // but always surface the first failure (and every failure in verbose mode).
+      if (!loggedTrackingError || config.verbose) {
+        loggedTrackingError = true;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[ERROR]  Failed to record proxied request: ${msg}`);
+      }
     }
   });
 

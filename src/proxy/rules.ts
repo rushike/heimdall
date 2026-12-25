@@ -11,7 +11,7 @@ export type ConnectRuleDecision =
   | { action: 'mitm' }
   | { action: 'reject'; rule: MockRule };
 
-function isUrlPattern(pattern: string): boolean {
+export function isUrlPattern(pattern: string): boolean {
   return pattern.includes('://') || pattern.includes('/');
 }
 
@@ -19,7 +19,7 @@ function escapeRegex(value: string): string {
   return value.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function matchUrlPattern(fullUrl: string, pattern: string): boolean {
+export function matchUrlPattern(fullUrl: string, pattern: string): boolean {
   const pat = pattern.trim();
   if (!pat) return false;
   if (pat.includes('*')) {
@@ -33,7 +33,7 @@ function matchUrlPattern(fullUrl: string, pattern: string): boolean {
  * Extracts the host portion of a URL pattern (best-effort) so `connect.ts`
  * knows whether to MITM a non-LLM HTTPS host for path-scoped rules.
  */
-function extractHostFromUrlPattern(pattern: string): string | null {
+export function extractHostFromUrlPattern(pattern: string): string | null {
   const trimmed = pattern.trim();
   if (!trimmed) return null;
 
@@ -49,7 +49,7 @@ function extractHostFromUrlPattern(pattern: string): string | null {
   return colonIdx > 0 ? hostPort.slice(0, colonIdx) : hostPort;
 }
 
-function matchesMethod(rule: MockRule, method: string): boolean {
+export function matchesMethod(rule: { method?: string }, method: string): boolean {
   if (!rule.method) return true;
   return rule.method.toUpperCase() === method.toUpperCase();
 }

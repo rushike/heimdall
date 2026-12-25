@@ -2,7 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { PassThrough } from 'node:stream';
 import zlib from 'node:zlib';
-import type { ProxyConfig } from '../config.js';
+import type { ProxyConfig, UpstreamProxyConfig } from '../config.js';
 import { matchMockRule, serializeMockResponse } from './rules.js';
 import {
   buildBasicAuthHeader,
@@ -12,7 +12,7 @@ import {
   parseAuthenticateHeader,
   parseProxyUrl,
   resolveAuthMode,
-  shouldBypassUpstream,
+  resolveUpstreamProxy,
   type NegotiateSession,
 } from './upstream.js';
 
@@ -164,17 +164,31 @@ function maybeDecompressBuffer(buf: Buffer, contentEncoding: string | string[] |
   return buf;
 }
 
-const cachedAgents = new WeakMap<object, https.Agent>();
+const cachedAgents = new Map<string, https.Agent>();
 
-function getHttpsAgent(config: ProxyConfig, targetHostname: string): https.Agent | undefined {
-  const upstream = config.upstreamProxy;
-  if (!upstream || shouldBypassUpstream(targetHostname, upstream)) {
+function getProxyAgentKey(proxy: UpstreamProxyConfig): string {
+  return JSON.stringify([
+    proxy.url ?? '',
+    proxy.auth ?? '',
+    proxy.username ?? '',
+    proxy.password ?? '',
+    proxy.spn ?? '',
+    proxy.tokenCommand ?? '',
+    proxy.caFile ?? '',
+  ]);
+}
+
+function getHttpsAgent(resolvedProxy: UpstreamProxyConfig | null): https.Agent | undefined {
+  if (!resolvedProxy || !resolvedProxy.url) {
     return undefined;
   }
-  let agent = cachedAgents.get(upstream);
+  const key = getProxyAgentKey(resolvedProxy);
+  let agent = cachedAgents.get(key);
   if (!agent) {
-    agent = createUpstreamHttpsAgent(upstream);
-    cachedAgents.set(upstream, agent);
+    // Bypass was already evaluated by resolveUpstreamProxy(); strip it here so
+    // an explicit `proxy: "default"` route can override `upstreamProxy.bypass`.
+    agent = createUpstreamHttpsAgent({ ...resolvedProxy, bypass: undefined });
+    cachedAgents.set(key, agent);
   }
   return agent;
 }
@@ -203,8 +217,10 @@ export function handleHttpRequest(
   const matchedRule = matchMockRule(targetUrl, req.method || 'GET', ctx.config.rules);
   if (matchedRule) {
     const mock = serializeMockResponse(matchedRule);
-    if (ctx.config.verbose) {
-      console.log(`[MOCK]   ${mock.status} ${req.method || 'GET'} ${targetUrl.toString()}`);
+    if (ctx.config.verbose || mock.status >= 400) {
+      console.log(
+        `[MOCK]   ${mock.status} ${req.method || 'GET'} ${targetUrl.toString()} (rule="${matchedRule.match}")`,
+      );
     }
     req.resume();
     res.writeHead(mock.status, mock.headers);
@@ -219,8 +235,17 @@ export function handleHttpRequest(
   let reqTruncated = false;
 
   const isHttps = targetUrl.protocol === 'https:';
-  const upstreamProxy = ctx.config.upstreamProxy;
-  const useUpstreamForHttp = !isHttps && upstreamProxy && !shouldBypassUpstream(targetUrl.hostname, upstreamProxy);
+  const resolvedUpstream = resolveUpstreamProxy(
+    targetUrl,
+    req.method || 'GET',
+    ctx.config.upstreamProxy,
+  );
+  if (ctx.config.verbose) {
+    console.log(
+      `[ROUTE]  ${req.method || 'GET'} ${targetUrl.toString()} -> ${resolvedUpstream?.url ?? 'DIRECT'}`,
+    );
+  }
+  const useUpstreamForHttp = !isHttps && Boolean(resolvedUpstream?.url);
   const upstreamHeaders = buildUpstreamHeaders(req.headers, targetUrl);
 
   const attachUpstreamResponse = (upstreamRes: http.IncomingMessage) => {
@@ -389,7 +414,8 @@ export function handleHttpRequest(
   };
 
   // Plain HTTP via upstream proxy: buffer request body so 407 auth challenges can be retried cleanly
-  if (useUpstreamForHttp && upstreamProxy) {
+  if (useUpstreamForHttp && resolvedUpstream) {
+    const upstreamProxy = resolvedUpstream;
     req.on('data', (chunk: Buffer) => {
       reqBytes += chunk.length;
       if (reqCollected < maxInspect) {
@@ -486,7 +512,7 @@ export function handleHttpRequest(
   });
 
   const transport = isHttps ? https : http;
-  const agent = isHttps ? getHttpsAgent(ctx.config, targetUrl.hostname) : undefined;
+  const agent = isHttps ? getHttpsAgent(resolvedUpstream) : undefined;
 
   const upstreamReq = transport.request(
     {

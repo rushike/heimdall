@@ -5,9 +5,28 @@ import { fileURLToPath } from 'node:url';
 
 export type UpstreamAuthMode = 'none' | 'basic' | 'negotiate' | 'auto';
 
+export type UpstreamProxyTarget =
+  | 'direct'
+  | 'default'
+  | string
+  | UpstreamProxyConfig;
+
+export interface UpstreamRouteRule {
+  /** Exact host, wildcard host (`*.example.com`), or URL prefix/glob (`https://api.openai.com/v1/*`) */
+  match: string;
+  /** Optional HTTP method filter (e.g. "GET", "POST"). Matches all if omitted. */
+  method?: string;
+  /** Target upstream: "direct", "default", a proxy URL string, or an UpstreamProxyConfig object. */
+  proxy: UpstreamProxyTarget;
+  /** Force/disable TLS MITM for non-LLM HTTPS hosts (auto-enabled for URL/method rules unless false). */
+  mitm?: boolean;
+  /** Default: true */
+  enabled?: boolean;
+}
+
 export interface UpstreamProxyConfig {
-  /** e.g. "http://proxy.corp.local:8080" */
-  url: string;
+  /** e.g. "http://proxy.corp.local:8080" (optional if only `routes` are configured) */
+  url?: string;
   /** Default: 'auto' if credentials provided, else 'none' */
   auth?: UpstreamAuthMode;
   /** Optional Kerberos SPN override (default: `HTTP@<proxyHost>`) */
@@ -23,6 +42,12 @@ export interface UpstreamProxyConfig {
   password?: string | null;
   /** Hostname patterns that bypass the upstream proxy (e.g. "127.0.0.1", "localhost", "*.internal") */
   bypass?: string[];
+  /** Per-host / exact-URL / method routing rules evaluated before `bypass` and default `url`. */
+  routes?: UpstreamRouteRule[];
+  /** Optional path to a corporate CA certificate or PEM bundle to trust & merge into ca-bundle.pem */
+  caFile?: string | null;
+  /** Optional: pass --use-system-ca when spawning the daemon (Node >= 22.15 / 24+) */
+  useSystemCa?: boolean;
 }
 
 export interface MockRule {
@@ -277,11 +302,14 @@ export function loadConfig(
   const envUpstreamTokenCmd = process.env.HEIMDALL_UPSTREAM_TOKEN_CMD?.trim();
   const envUpstreamUser = process.env.HEIMDALL_UPSTREAM_USER;
   const envUpstreamPass = process.env.HEIMDALL_UPSTREAM_PASS;
+  const envUpstreamCaFile = process.env.HEIMDALL_UPSTREAM_CA_FILE?.trim();
+  const envUpstreamUseSystemCa = parseBoolean(process.env.HEIMDALL_UPSTREAM_USE_SYSTEM_CA);
   const envNoProxy = parseCsv(process.env.HEIMDALL_NO_PROXY);
 
   let upstreamProxy: UpstreamProxyConfig | null = null;
   const resolvedUrl = envUpstreamUrl || baseUpstream?.url || '';
-  if (resolvedUrl) {
+  const baseRoutes = Array.isArray(baseUpstream?.routes) ? baseUpstream.routes : [];
+  if (resolvedUrl || baseRoutes.length > 0) {
     const mergedBypass = Array.from(
       new Set([
         ...(baseUpstream?.bypass ?? []),
@@ -289,13 +317,16 @@ export function loadConfig(
       ]),
     );
     upstreamProxy = {
-      url: resolvedUrl,
+      ...(resolvedUrl ? { url: resolvedUrl } : {}),
       auth: envUpstreamAuth ?? baseUpstream?.auth ?? undefined,
       spn: envUpstreamSpn ?? baseUpstream?.spn ?? null,
       tokenCommand: envUpstreamTokenCmd ?? baseUpstream?.tokenCommand ?? null,
       username: envUpstreamUser ?? baseUpstream?.username ?? null,
       password: envUpstreamPass ?? baseUpstream?.password ?? null,
       bypass: mergedBypass.length > 0 ? mergedBypass : undefined,
+      ...(baseRoutes.length > 0 ? { routes: baseRoutes } : {}),
+      caFile: envUpstreamCaFile ?? baseUpstream?.caFile ?? null,
+      useSystemCa: envUpstreamUseSystemCa ?? baseUpstream?.useSystemCa ?? false,
     };
   }
 
@@ -399,7 +430,7 @@ export function getConfigValueByPath(
   return { found: true, value: current };
 }
 
-type KeyKind = 'string' | 'int' | 'bool' | 'auth' | 'stringArray' | 'rules' | 'upstreamProxy';
+type KeyKind = 'string' | 'int' | 'bool' | 'auth' | 'stringArray' | 'rules' | 'upstreamProxy' | 'upstreamRoutes';
 
 interface KeySchema {
   kind: KeyKind;
@@ -419,17 +450,25 @@ const CONFIG_KEY_SCHEMA: Record<string, KeySchema> = {
   llmHosts: { kind: 'stringArray' },
   rules: { kind: 'rules' },
   upstreamProxy: { kind: 'upstreamProxy', nullable: true },
-  'upstreamProxy.url': { kind: 'string' },
+  'upstreamProxy.url': { kind: 'string', nullable: true },
   'upstreamProxy.auth': { kind: 'auth' },
   'upstreamProxy.spn': { kind: 'string', nullable: true },
   'upstreamProxy.tokenCommand': { kind: 'string', nullable: true },
   'upstreamProxy.username': { kind: 'string', nullable: true },
   'upstreamProxy.password': { kind: 'string', nullable: true },
   'upstreamProxy.bypass': { kind: 'stringArray' },
+  'upstreamProxy.routes': { kind: 'upstreamRoutes' },
+  'upstreamProxy.caFile': { kind: 'string', nullable: true },
+  'upstreamProxy.useSystemCa': { kind: 'bool' },
 };
 
 function isJsonContainerKind(kind: KeyKind): boolean {
-  return kind === 'stringArray' || kind === 'rules' || kind === 'upstreamProxy';
+  return (
+    kind === 'stringArray' ||
+    kind === 'rules' ||
+    kind === 'upstreamProxy' ||
+    kind === 'upstreamRoutes'
+  );
 }
 
 function readJsonFromPath(filePath: string): unknown {
@@ -473,19 +512,61 @@ function validateRules(value: unknown): MockRule[] {
   return value as MockRule[];
 }
 
+function validateUpstreamRoutes(value: unknown, fieldName = 'upstreamProxy.routes'): UpstreamRouteRule[] {
+  if (!Array.isArray(value)) {
+    throw new Error(`"${fieldName}" must be a JSON array of route objects`);
+  }
+  for (let i = 0; i < value.length; i++) {
+    const r = value[i] as Record<string, unknown> | null;
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      throw new Error(`"${fieldName}[${i}]" must be an object`);
+    }
+    if (typeof r.match !== 'string' || !r.match.trim()) {
+      throw new Error(`"${fieldName}[${i}].match" must be a non-empty string`);
+    }
+    if (r.method !== undefined && (typeof r.method !== 'string' || !r.method.trim())) {
+      throw new Error(`"${fieldName}[${i}].method" must be a non-empty string`);
+    }
+    if (typeof r.proxy === 'string') {
+      if (!r.proxy.trim()) {
+        throw new Error(`"${fieldName}[${i}].proxy" must be a non-empty string or object`);
+      }
+    } else if (r.proxy && typeof r.proxy === 'object' && !Array.isArray(r.proxy)) {
+      const p = r.proxy as Record<string, unknown>;
+      if (typeof p.url !== 'string' || !p.url.trim()) {
+        throw new Error(`"${fieldName}[${i}].proxy.url" must be a non-empty string`);
+      }
+      if (p.auth !== undefined && p.auth !== null && !parseAuthMode(String(p.auth))) {
+        throw new Error(`"${fieldName}[${i}].proxy.auth" must be one of: none, basic, negotiate, auto`);
+      }
+    } else {
+      throw new Error(`"${fieldName}[${i}].proxy" must be "direct", "default", a proxy URL, or a proxy object`);
+    }
+  }
+  return value as UpstreamRouteRule[];
+}
+
 function validateUpstreamProxy(value: unknown): UpstreamProxyConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new Error('"upstreamProxy" must be a JSON object or null');
   }
   const obj = value as Record<string, unknown>;
-  if (typeof obj.url !== 'string' || !obj.url.trim()) {
+  const hasUrl = typeof obj.url === 'string' && Boolean(obj.url.trim());
+  const hasRoutes = Array.isArray(obj.routes) && obj.routes.length > 0;
+  if (obj.url !== undefined && obj.url !== null && !hasUrl) {
     throw new Error('"upstreamProxy.url" must be a non-empty string');
+  }
+  if (!hasUrl && !hasRoutes) {
+    throw new Error('"upstreamProxy" requires a non-empty "url" or at least one entry in "routes"');
   }
   if (obj.auth !== undefined && obj.auth !== null && !parseAuthMode(String(obj.auth))) {
     throw new Error('"upstreamProxy.auth" must be one of: none, basic, negotiate, auto');
   }
   if (obj.bypass !== undefined && obj.bypass !== null) {
     validateStringArray('upstreamProxy.bypass', obj.bypass);
+  }
+  if (obj.routes !== undefined && obj.routes !== null) {
+    validateUpstreamRoutes(obj.routes);
   }
   return value as UpstreamProxyConfig;
 }
@@ -555,6 +636,8 @@ function resolveAndValidateValue(key: string, rawValue: string, schema: KeySchem
       return validateStringArray(key, candidate);
     case 'rules':
       return validateRules(candidate);
+    case 'upstreamRoutes':
+      return validateUpstreamRoutes(candidate);
     case 'upstreamProxy':
       if (candidate === null && schema.nullable) return null;
       return validateUpstreamProxy(candidate);
@@ -626,14 +709,18 @@ export function applyConfigAssignments(
     }
   }
 
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, configPath);
+  writeJsonAtomic(configPath, next);
 
   return {
     configPath,
     updatedKeys: parsedUpdates.map((u) => u.key),
     config: next,
   };
+}
+
+export function writeJsonAtomic(filePath: string, data: unknown): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, filePath);
 }

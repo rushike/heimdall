@@ -23,7 +23,7 @@ Live filterable request log showing client, provider, model, mode, status, token
 ## New Machine Setup (Step-by-Step)
 
 ### Prerequisites
-- **Node.js `>= 22.5.0`** (uses built-in `node:sqlite` on Node `>= 23`, and optional `better-sqlite3` on Node `<= 22`).
+- **Node.js `>= 22.0.0`** (uses `better-sqlite3` `13.x`).
 - **Optional (corporate proxy with Kerberos/Negotiate)**: active ticket via `kinit` plus an already-installed `kerberos` package, system `python3` (`gssapi`/`kerberos`), or a custom `upstreamProxy.tokenCommand` script.
 
 ### Step 1: Install Heimdall
@@ -37,17 +37,50 @@ npm install git+https://github.com/rushike/heimdall.git#release
 # Option B: Release .tgz tarball
 npm install https://<host>/heimdall-<version>.tgz
 
-# Option C: Local source clone (builds and installs globally)
+# Option C: Local source clone (prompts global/prefix/local, installs, then runs `heimdall init` automatically)
 git clone https://github.com/rushike/heimdall.git
 cd heimdall
 ./scripts/install.sh
+
+# Non-interactive examples:
+./scripts/install.sh --prefix ~/dev/heimdall -- --yes --upstream http://proxy.corp.local:8080 --auth negotiate
+./scripts/install.sh --local --no-init   # build only, skip init
 ```
 
 > **Tip for `npm exec`**: Always put `--` before Heimdall flags so `npm` doesn't consume them:
 > `npm exec heimdall -- start -d --config ~/.heimdall/config.json`
 > After a global install (`npm install -g ...`), omit `--` (`heimdall start -d --config ...`).
 
-### Step 2: Configure `~/.heimdall/config.json`
+### Step 2: Initialize with `heimdall init` (Recommended)
+
+Run the interactive setup wizard (shows current/default values — press Enter to keep them):
+
+```bash
+npm exec heimdall -- init
+```
+
+Or run it non-interactively in one command:
+
+```bash
+npm exec heimdall -- init --yes \
+  --data-dir "/path/to/heimdall-data" \
+  --upstream "http://proxy.corp.local:8080" \
+  --auth negotiate \
+  --bypass "127.0.0.1,localhost,.corp.local" \
+  --extra-ca "/path/to/corp-ca.pem" \
+  --use-system-ca \
+  --start
+```
+
+What `heimdall init` handles for you:
+- Writes `~/.heimdall/config.json` atomically (`dataDir`, `host`, `proxyPort`, `uiPort`, `captureBodies`, `verbose`, `upstreamProxy`, `llmHosts`, `rules`).
+- Generates `<dataDir>/ca-cert.pem` and `<dataDir>/ca-bundle.pem` — and if you pass `--extra-ca <path>` (or enter a cert path during the prompt), merges your corporate CA directly into `ca-bundle.pem` and saves it to `upstreamProxy.caFile`.
+- Keeps `--trust` (macOS login keychain) strictly opt-in; it isn't needed when clients use `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` / `ca-bundle.pem`.
+- Runs quick self-checks for SQLite write access and (when `auth=negotiate`) Kerberos token generation (`--skip-checks` to skip).
+- Optionally starts or restarts the daemon with `--use-system-ca` (when enabled on Node `>= 22.15` / `24+`).
+- For Basic Auth, set `HEIMDALL_UPSTREAM_PASS` in your environment instead of storing a plaintext password in `config.json`.
+
+#### Manual Alternative: Edit `~/.heimdall/config.json` with `config`
 
 `postinstall` (and first run) creates `~/.heimdall/config.json` and keeps `~/.heimdall/config.default.json` synced as a reference — user edits are never overwritten.
 
@@ -58,8 +91,9 @@ npm exec heimdall -- config list
 # Optional: change data directory (proxy.db, packs/, Root CA, PID, log)
 npm exec heimdall -- config dataDir="/path/to/heimdall-data"
 
-# Optional: set upstream corporate proxy with Kerberos/Negotiate auth
+# Optional: set upstream corporate proxy with Kerberos/Negotiate auth and CA options
 npm exec heimdall -- config upstreamProxy.url="http://proxy.corp.local:8080" upstreamProxy.auth=negotiate
+npm exec heimdall -- config upstreamProxy.caFile="/path/to/corp-ca.pem" upstreamProxy.useSystemCa=true
 
 # Optional: load LLM hosts or site restriction/mock rules from JSON files
 npm exec heimdall -- config llmHosts="/path/llmhosts.json"
@@ -85,7 +119,7 @@ npm exec heimdall -- stop
 
 ### Step 4: Trust the Local Root CA (for HTTPS MITM)
 
-Starting Heimdall once generates `ca.crt` and `ca-bundle.pem` inside your `dataDir` (macOS default: `~/Library/Application Support/heimdall`).
+Starting Heimdall once generates `ca-cert.pem` and `ca-bundle.pem` inside your `dataDir` (macOS default: `~/Library/Application Support/heimdall`).
 
 - **macOS** (adds to login keychain, no `sudo`):
   ```bash
@@ -93,12 +127,12 @@ Starting Heimdall once generates `ca.crt` and `ca-bundle.pem` inside your `dataD
   ```
 - **Linux (Debian/Ubuntu)**:
   ```bash
-  sudo cp "<dataDir>/ca.crt" /usr/local/share/ca-certificates/heimdall.crt
+  sudo cp "<dataDir>/ca-cert.pem" /usr/local/share/ca-certificates/heimdall.crt
   sudo update-ca-certificates
   ```
 - **Windows (PowerShell as Admin)**:
   ```powershell
-  certutil -addstore -f "Root" "<dataDir>\ca.crt"
+  certutil -addstore -f "Root" "<dataDir>\ca-cert.pem"
   ```
 - **Or per-process (no OS trust change)**: export `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, and `REQUESTS_CA_BUNDLE` (see Step 5).
 
@@ -112,7 +146,7 @@ npm exec heimdall -- run -- <your-command>
 npm exec heimdall -- env --port 8787
 ```
 
-*(Zero-TLS alternative: point OpenAI/Anthropic/Gemini SDK base URLs to `http://127.0.0.1:8787/openai/v1`, `/anthropic`, or `/gemini`.)*
+*(Zero-TLS alternative: point OpenAI/Anthropic/Gemini SDK base URLs to `http://127.0.0.1:8787/openai/v1`, `/anthropic`, or `/gemini`. Note that `run` and `env` automatically include `upstreamProxy.bypass` entries in `NO_PROXY`.)*
 
 ### Step 6: Verify Everything Works
 
@@ -128,6 +162,23 @@ npm exec heimdall -- env --port 8787
    npm exec heimdall -- link-convs
    npm exec heimdall -- pack
    ```
+
+### Uninstall
+
+Remove the daemon/service, `configDir`, `dataDir`, optional macOS keychain CA, and installed `heimdall` package:
+
+```bash
+# Interactive (prompts before deleting configDir, dataDir, keychain cert, and package)
+heimdall uninstall
+# Or from a source clone:
+./scripts/uninstall.sh
+
+# Preview what would be removed without deleting anything
+heimdall uninstall --dry-run
+
+# Non-interactive cleanup for a custom prefix install
+./scripts/uninstall.sh --prefix ~/dev/heimdall -- --yes
+```
 
 ---
 
@@ -202,10 +253,10 @@ npm exec heimdall -- config list llmHosts
 ```
 
 - Unknown keys and invalid value types fail fast without modifying `config.json`.
-- For array/object keys (`llmHosts`, `rules`, `upstreamProxy`, `upstreamProxy.bypass`), existing `.json` paths, `@/path/file.json`, and inline JSON are all accepted and **replace** the target key.
+- For array/object keys (`llmHosts`, `rules`, `upstreamProxy`, `upstreamProxy.bypass`, `upstreamProxy.routes`), existing `.json` paths, `@/path/file.json`, and inline JSON are all accepted and **replace** the target key.
 - Writes are atomic (temp file + rename) and preserve all other keys in `config.json`.
 
-### Upstream Proxy (Kerberos / Negotiate) & Site Restriction Rules
+### Upstream Proxy (Kerberos / Negotiate), Per-Host/URL Routing & Site Restriction Rules
 
 Configure in `~/.heimdall/config.json`:
 
@@ -216,7 +267,31 @@ Configure in `~/.heimdall/config.json`:
     "auth": "negotiate",
     "spn": "HTTP@proxy.corp.local",
     "tokenCommand": null,
-    "bypass": ["127.0.0.1", "localhost", "*.internal"]
+    "bypass": ["127.0.0.1", "localhost", "*.internal"],
+    "routes": [
+      {
+        "match": "https://internal.corp/ai/*",
+        "proxy": "default"
+      },
+      {
+        "match": "api.openai.com",
+        "proxy": "http://llm-proxy.corp.local:8080"
+      },
+      {
+        "match": "https://telemetry.example.com/events*",
+        "method": "POST",
+        "proxy": "direct"
+      },
+      {
+        "match": "*.eu.example.com",
+        "proxy": {
+          "url": "http://eu-proxy.corp.local:8080",
+          "auth": "basic",
+          "username": "alice",
+          "password": "secret"
+        }
+      }
+    ]
   },
   "rules": [
     {
@@ -234,8 +309,17 @@ Configure in `~/.heimdall/config.json`:
 }
 ```
 
+- **Per-host / exact-URL routing (`upstreamProxy.routes`)**: Evaluated first-match-wins **before** `upstreamProxy.bypass` and the default `upstreamProxy.url`:
+  - `proxy: "direct"` bypasses upstream proxies (including exact-URL bypasses).
+  - `proxy: "default"` explicitly uses the top-level `upstreamProxy.url` (can override a `bypass` pattern).
+  - `proxy: "http://host:port"` uses that proxy unauthenticated (`auth: "none"`).
+  - `proxy: { url, auth, spn, tokenCommand, username, password, caFile }` uses an inline proxy config with its own auth/CA.
+  - `upstreamProxy.url` is optional when `routes` is set — unmatched traffic defaults to `direct`.
+  - For non-LLM HTTPS hosts, URL-path or `method` routes auto-enable TLS MITM (set `"mitm": false` to opt out). Host-only routes stay blind-tunneled.
+  - Set via CLI: `npm exec heimdall -- config upstreamProxy.routes=@routes.json`.
+
 - **Kerberos without native `kerberos` addon**: `scripts/kerberos-token.mjs` tries any already-installed `kerberos` package or system `python3` (`gssapi` / `kerberos`), or you can point `upstreamProxy.tokenCommand` (or `HEIMDALL_UPSTREAM_TOKEN_CMD`) to a custom script accepting `[spn, challengeBase64]` and printing the base64 token to stdout.
-- **SQLite compatibility across Node versions**: `better-sqlite3` is an `optionalDependency`. On **Node ≤ 22**, Heimdall prefers `better-sqlite3` (falling back to `node:sqlite`). On **Node ≥ 23 (23–26+)**, Heimdall uses built-in `node:sqlite` (`DatabaseSync`) directly with zero native compilation.
+- **SQLite driver**: Uses `better-sqlite3` `13.x` directly (requires Node.js `>= 22.0.0`).
 - **Publishing a release**: Run `node scripts/build-release.mjs --pack --stage-branch` to generate `dist-release/heimdall-<version>.tgz` and a clean `release-stage/` directory (only `dist/`, trimmed `package.json` without `devDependencies`/`prepare`, `config.default.json`, `scripts/`, `README.md`, `LICENSE`).
 
 ## Build & Test

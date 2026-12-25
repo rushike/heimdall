@@ -4,7 +4,11 @@ import tls from 'node:tls';
 import { isLlmHost, type ProxyConfig } from '../config.js';
 import type { CertManager } from '../tls/ca.js';
 import { evaluateConnectRules } from './rules.js';
-import { openUpstreamTunnel } from './upstream.js';
+import {
+  openUpstreamTunnel,
+  resolveUpstreamProxy,
+  shouldMitmForUpstreamRoute,
+} from './upstream.js';
 
 export function parseConnectTarget(target: string): { host: string; port: number } | null {
   const trimmed = target.trim();
@@ -72,17 +76,26 @@ export function createConnectHandler(
     if (ruleDecision.action === 'reject') {
       const status = ruleDecision.rule.status;
       const reason = http.STATUS_CODES[status] || 'Blocked';
-      if (config.verbose) console.log(`[BLOCK]  ${status} ${host}:${port}`);
+      if (config.verbose || status >= 400) {
+        console.log(`[BLOCK]  ${status} ${host}:${port} (rule="${ruleDecision.rule.match}")`);
+      }
       clientSocket.end(`HTTP/1.1 ${status} ${reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
       return;
     }
 
-    const shouldMitm = ruleDecision.action === 'mitm' || isLlmHost(host, config.llmHosts);
+    const shouldMitm =
+      ruleDecision.action === 'mitm' ||
+      isLlmHost(host, config.llmHosts) ||
+      shouldMitmForUpstreamRoute(host, config.upstreamProxy);
     if (!shouldMitm) {
-      if (config.verbose) console.log(`[TUNNEL] ${host}:${port}`);
+      const targetUrl = new URL(`https://${host.includes(':') ? `[${host}]` : host}:${port}/`);
+      const resolvedProxy = resolveUpstreamProxy(targetUrl, undefined, config.upstreamProxy);
+      if (config.verbose) {
+        console.log(`[TUNNEL] ${host}:${port} -> ${resolvedProxy?.url ?? 'DIRECT'}`);
+      }
       // Blind TCP tunnel (direct or via upstream proxy): zero TLS interception, zero inspection
       try {
-        const { socket: upstream, head: upstreamHead } = await openUpstreamTunnel(host, port, config.upstreamProxy);
+        const { socket: upstream, head: upstreamHead } = await openUpstreamTunnel(host, port, resolvedProxy);
         if (clientSocket.destroyed) {
           upstream.destroy();
           return;

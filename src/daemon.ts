@@ -139,6 +139,8 @@ export interface StartDaemonOptions {
   dataDir: string;
   scriptPath: string;
   args: string[];
+  /** Extra Node.js CLI flags (e.g. `--use-system-ca`) placed before `scriptPath`. */
+  nodeArgs?: string[];
   startupCheckMs?: number;
 }
 
@@ -159,11 +161,15 @@ export async function startDaemonProcess(opts: StartDaemonOptions): Promise<{
   const outFd = fs.openSync(logFile, 'a');
   let childPid: number | undefined;
   try {
-    const child = spawn(process.execPath, [opts.scriptPath, ...opts.args], {
-      detached: true,
-      stdio: ['ignore', outFd, outFd],
-      env: process.env,
-    });
+    const child = spawn(
+      process.execPath,
+      [...(opts.nodeArgs ?? []), opts.scriptPath, ...opts.args],
+      {
+        detached: true,
+        stdio: ['ignore', outFd, outFd],
+        env: process.env,
+      },
+    );
     childPid = child.pid;
     if (!childPid) {
       throw new Error('Failed to spawn heimdall daemon process');

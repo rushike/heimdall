@@ -25,9 +25,13 @@ import {
   writePidFile,
 } from './daemon.js';
 import { HeimdallDB } from './db/sqlite.js';
+import { formatDoctorReport, runDoctor } from './doctor.js';
 import { linkConversations } from './etl/link-convs.js';
 import { startHeimdall } from './index.js';
+import { runInitWizard } from './init.js';
+import { installUserService, uninstallUserService } from './service.js';
 import { ensureRootCA } from './tls/ca.js';
+import { runUninstall } from './uninstall.js';
 
 function parseDurationMs(since: string): number {
   if (!since || since === 'all' || since === '0') return 0;
@@ -108,7 +112,166 @@ function addStartOptions(cmd: Command): Command {
     .option('-v, --verbose', 'Log CONNECT tunnels, MITM handshakes, mocks/blocks, and tracked requests');
 }
 
+function resolveDaemonNodeArgs(config: ProxyConfig): string[] {
+  if (!config.upstreamProxy?.useSystemCa) return [];
+  const [majorStr, minorStr] = process.versions.node.split('.');
+  const major = Number(majorStr);
+  const minor = Number(minorStr);
+  if (major > 22 || (major === 22 && minor >= 15)) {
+    return ['--use-system-ca'];
+  }
+  return [];
+}
+
+function buildNoProxyValue(config: ProxyConfig, existing?: string): string {
+  const parts = [
+    ...(existing ? existing.split(',').map((s) => s.trim()).filter(Boolean) : []),
+    ...(config.upstreamProxy?.bypass ?? []),
+    '127.0.0.1',
+    'localhost',
+  ];
+  return Array.from(new Set(parts)).join(',');
+}
+
+program
+  .command('doctor')
+  .description('Run diagnostic checks for Node.js, config, SQLite, CAs, upstream proxy, and Kerberos')
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .option('--data-dir <path>', 'Data directory override')
+  .action(async (opts) => {
+    const report = await runDoctor({
+      configPath: opts.config ? String(opts.config) : undefined,
+      dataDir: opts.dataDir ? String(opts.dataDir) : undefined,
+    });
+    console.log(formatDoctorReport(report));
+    if (!report.ok) {
+      process.exit(1);
+    }
+  });
+
+const serviceCmd = program
+  .command('service')
+  .description('Install or uninstall a user-level launchd (macOS) or systemd (Linux) service');
+
+serviceCmd
+  .command('install')
+  .description('Install and start a user-level Heimdall service')
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .option('--data-dir <path>', 'Data directory override')
+  .action((opts) => {
+    const configPath = opts.config ? path.resolve(String(opts.config)) : getDefaultConfigPath();
+    const resolved = loadConfig(
+      opts.dataDir ? { dataDir: path.resolve(String(opts.dataDir)) } : {},
+      { configPath: opts.config ? String(opts.config) : undefined },
+    );
+    const res = installUserService({
+      scriptPath: currentScriptPath,
+      configPath,
+      dataDir: resolved.dataDir,
+      nodeArgs: resolveDaemonNodeArgs(resolved),
+    });
+    console.log(`Installed ${res.platform} user service: ${res.filePath}`);
+    console.log(`Activated: ${res.activated ? 'yes' : 'no (load manually with launchctl/systemctl)'}`);
+  });
+
+serviceCmd
+  .command('uninstall')
+  .description('Stop and remove the user-level Heimdall service')
+  .action(() => {
+    const res = uninstallUserService();
+    console.log(res.removed ? `Removed service file: ${res.filePath}` : `Service file not found: ${res.filePath}`);
+  });
+
+program
+  .command('uninstall')
+  .description('Stop daemon/service and remove configDir, dataDir, optional keychain CA, and installed package')
+  .option('--config-dir <path>', 'Config directory to remove (default: ~/.heimdall)')
+  .option('--config <path>', 'Explicit path to config.json')
+  .option('--data-dir <path>', 'Data directory override to remove')
+  .option('--prefix <dir>', 'Custom npm prefix where Heimdall is installed')
+  .option('--remove-keychain', 'Remove "Heimdall Local Root CA" from macOS login keychain')
+  .option('--dry-run', 'Show what would be removed without deleting anything')
+  .option('-y, --yes', 'Non-interactive mode: proceed without confirmation prompts')
+  .action(async (opts) => {
+    try {
+      await runUninstall({
+        configDir: opts.configDir ? String(opts.configDir) : undefined,
+        config: opts.config ? String(opts.config) : undefined,
+        dataDir: opts.dataDir ? String(opts.dataDir) : undefined,
+        prefix: opts.prefix ? String(opts.prefix) : undefined,
+        removeKeychain: opts.removeKeychain ? true : undefined,
+        dryRun: Boolean(opts.dryRun),
+        yes: Boolean(opts.yes),
+        scriptPath: currentScriptPath,
+      });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
 const currentScriptPath = fileURLToPath(import.meta.url);
+
+program
+  .command('init')
+  .description('Interactive (or --yes flag-driven) setup wizard for configDir, dataDir, CA, checks, service, and daemon')
+  .option('--config-dir <path>', 'Config directory for config.json and config.default.json (default: ~/.heimdall)')
+  .option('--config <path>', 'Explicit path to config.json (overrides --config-dir)')
+  .option('--data-dir <path>', 'Data directory for proxy.db, packs, and Root CA')
+  .option('--host <host>', 'Listener bind host')
+  .option('-p, --port <number>', 'Proxy listener port')
+  .option('--ui-port <number>', 'Web dashboard port')
+  .option('--capture-bodies', 'Persist raw request/response bodies to chunk store')
+  .option('--no-capture-bodies', 'Disable persisting raw request/response bodies')
+  .option('--verbose', 'Enable verbose logging by default')
+  .option('--upstream <url>', 'Upstream corporate HTTP proxy URL')
+  .option('--auth <mode>', 'Upstream proxy auth mode: none | auto | negotiate | basic')
+  .option('--spn <spn>', 'Kerberos SPN override (default: HTTP@<proxyHost>)')
+  .option('--token-command <cmd>', 'Custom command emitting base64 SPNEGO token to stdout')
+  .option('--bypass <hosts>', 'Comma-separated hosts bypassing the upstream proxy')
+  .option('--extra-ca <path>', 'Path to corporate CA certificate/bundle to merge into ca-bundle.pem')
+  .option('--include-macos-keychain', 'Merge macOS System Keychain CAs into ca-bundle.pem')
+  .option('--use-system-ca', 'Pass --use-system-ca when spawning the daemon (Node >= 22.15 / 24+)')
+  .option('--llm-hosts <hosts>', 'Comma-separated extra llmHosts to append, or @file.json to replace')
+  .option('--rules <file>', 'Path to JSON array of mock/block rules to import')
+  .option('--trust', 'Trust Heimdall Root CA in macOS login keychain')
+  .option('--service', 'Install user-level launchd (macOS) or systemd (Linux) auto-start service')
+  .option('--start', 'Start (or restart) Heimdall daemon after setup')
+  .option('--skip-checks', 'Skip SQLite and Kerberos self-checks')
+  .option('-y, --yes', 'Non-interactive mode: accept existing/default values for unflagged options')
+  .action(async (opts) => {
+    try {
+      await runInitWizard({
+        configDir: opts.configDir ? String(opts.configDir) : undefined,
+        config: opts.config ? String(opts.config) : undefined,
+        dataDir: opts.dataDir ? String(opts.dataDir) : undefined,
+        host: opts.host ? String(opts.host) : undefined,
+        port: opts.port,
+        uiPort: opts.uiPort,
+        captureBodies: typeof opts.captureBodies === 'boolean' ? opts.captureBodies : undefined,
+        verbose: opts.verbose ? true : undefined,
+        upstream: opts.upstream ? String(opts.upstream) : undefined,
+        auth: opts.auth ? (String(opts.auth).toLowerCase() as UpstreamAuthMode) : undefined,
+        spn: opts.spn ? String(opts.spn) : undefined,
+        tokenCommand: opts.tokenCommand ? String(opts.tokenCommand) : undefined,
+        bypass: opts.bypass ? String(opts.bypass) : undefined,
+        extraCa: opts.extraCa ? String(opts.extraCa) : undefined,
+        includeMacosKeychain: opts.includeMacosKeychain ? true : undefined,
+        useSystemCa: opts.useSystemCa ? true : undefined,
+        llmHosts: opts.llmHosts ? String(opts.llmHosts) : undefined,
+        rules: opts.rules ? String(opts.rules) : undefined,
+        trust: opts.trust ? true : undefined,
+        service: opts.service ? true : undefined,
+        start: opts.start ? true : undefined,
+        skipChecks: opts.skipChecks ? true : undefined,
+        yes: Boolean(opts.yes),
+        scriptPath: currentScriptPath,
+      });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
 
 addStartOptions(
   program
@@ -125,6 +288,7 @@ addStartOptions(
         dataDir: resolved.dataDir,
         scriptPath: currentScriptPath,
         args: buildStartArgsFromOpts(opts),
+        nodeArgs: resolveDaemonNodeArgs(resolved),
       });
       console.log(`heimdall started in background (PID ${started.pid})`);
       console.log(`Proxy:                  http://${resolved.host}:${resolved.proxyPort}`);
@@ -198,6 +362,7 @@ addStartOptions(
     dataDir: resolved.dataDir,
     scriptPath: currentScriptPath,
     args: buildStartArgsFromOpts(opts),
+    nodeArgs: resolveDaemonNodeArgs(resolved),
   });
   console.log(`heimdall restarted (PID ${started.pid})`);
   console.log(`Proxy:                  http://${resolved.host}:${resolved.proxyPort}`);
@@ -357,8 +522,9 @@ program
   .option('-p, --port <number>', 'Proxy port', '8787')
   .action((cmdArgs: string[], opts) => {
     const config = loadConfig({ proxyPort: Number(opts.port) });
-    const ca = ensureRootCA(config.dataDir);
+    const ca = ensureRootCA(config.dataDir, { extraCaPath: config.upstreamProxy?.caFile });
     const proxyUrl = `http://${config.host}:${config.proxyPort}`;
+    const nodeExtraCa = config.upstreamProxy?.caFile ? ca.bundlePath : ca.certPath;
 
     const childEnv: NodeJS.ProcessEnv = {
       ...process.env,
@@ -366,11 +532,9 @@ program
       HTTPS_PROXY: proxyUrl,
       http_proxy: proxyUrl,
       https_proxy: proxyUrl,
-      NO_PROXY: process.env.NO_PROXY
-        ? `${process.env.NO_PROXY},127.0.0.1,localhost`
-        : '127.0.0.1,localhost',
-      // Prefer NODE_EXTRA_CA_CERTS for Node runtimes; use combined ca-bundle.pem for SSL_CERT_FILE/REQUESTS_CA_BUNDLE
-      NODE_EXTRA_CA_CERTS: ca.certPath,
+      NO_PROXY: buildNoProxyValue(config, process.env.NO_PROXY),
+      // Use merged ca-bundle.pem when a corporate CA is configured so Node trusts both Heimdall and internal CAs
+      NODE_EXTRA_CA_CERTS: nodeExtraCa,
       SSL_CERT_FILE: ca.bundlePath,
       REQUESTS_CA_BUNDLE: ca.bundlePath,
     };
@@ -396,8 +560,10 @@ program
   .option('-p, --port <number>', 'Proxy port', '8787')
   .action((opts) => {
     const config = loadConfig({ proxyPort: Number(opts.port) });
-    const ca = ensureRootCA(config.dataDir);
+    const ca = ensureRootCA(config.dataDir, { extraCaPath: config.upstreamProxy?.caFile });
     const base = `http://${config.host}:${config.proxyPort}`;
+    const noProxy = buildNoProxyValue(config);
+    const nodeExtraCa = config.upstreamProxy?.caFile ? ca.bundlePath : ca.certPath;
 
     console.log('# --- Option A: Reverse Proxy (Zero TLS Setup) ---');
     console.log(`export OPENAI_BASE_URL="${base}/openai/v1"`);
@@ -407,8 +573,8 @@ program
     console.log('# --- Option B: Selective MITM Forward Proxy ---');
     console.log(`export HTTP_PROXY="${base}"`);
     console.log(`export HTTPS_PROXY="${base}"`);
-    console.log(`export NO_PROXY="127.0.0.1,localhost"`);
-    console.log(`export NODE_EXTRA_CA_CERTS="${ca.certPath}"`);
+    console.log(`export NO_PROXY="${noProxy}"`);
+    console.log(`export NODE_EXTRA_CA_CERTS="${nodeExtraCa}"`);
     console.log(`export SSL_CERT_FILE="${ca.bundlePath}"`);
     console.log(`export REQUESTS_CA_BUNDLE="${ca.bundlePath}"`);
   });
@@ -661,7 +827,7 @@ program
   .option('--macos-keychain', 'Add CA to macOS login keychain without sudo', false)
   .action((opts) => {
     const config = loadConfig();
-    const ca = ensureRootCA(config.dataDir);
+    const ca = ensureRootCA(config.dataDir, { extraCaPath: config.upstreamProxy?.caFile });
     if (opts.macosKeychain) {
       if (process.platform !== 'darwin') {
         console.error('--macos-keychain is only supported on macOS.');

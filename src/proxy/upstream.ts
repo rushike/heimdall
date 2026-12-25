@@ -5,7 +5,18 @@ import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
-import { matchHostPattern, type UpstreamAuthMode, type UpstreamProxyConfig } from '../config.js';
+import {
+  matchHostPattern,
+  type UpstreamAuthMode,
+  type UpstreamProxyConfig,
+  type UpstreamProxyTarget,
+} from '../config.js';
+import {
+  extractHostFromUrlPattern,
+  isUrlPattern,
+  matchesMethod,
+  matchUrlPattern,
+} from './rules.js';
 
 export interface NegotiateSession {
   step(challengeBase64: string): Promise<string>;
@@ -37,6 +48,98 @@ export function shouldBypassUpstream(
   return upstreamProxy.bypass.some((pattern) => matchHostPattern(targetHost, pattern));
 }
 
+function materializeProxyTarget(
+  target: UpstreamProxyTarget,
+  defaultProxy: UpstreamProxyConfig,
+): UpstreamProxyConfig | null {
+  if (typeof target === 'string') {
+    const normalized = target.trim();
+    const lower = normalized.toLowerCase();
+    if (!normalized || lower === 'direct') return null;
+    if (lower === 'default') {
+      return defaultProxy.url ? defaultProxy : null;
+    }
+    return { url: normalized, auth: 'none' };
+  }
+  return target.url ? target : null;
+}
+
+/**
+ * Resolves the effective upstream proxy for a target URL & optional HTTP method.
+ * Evaluation order (first match wins):
+ *   1. `upstreamProxy.routes` (exact URL/prefix/glob, host, wildcard, optional method)
+ *   2. `upstreamProxy.bypass` (hostname match -> null/direct)
+ *   3. Default `upstreamProxy.url` (if set)
+ *   4. null (direct)
+ */
+export function resolveUpstreamProxy(
+  targetUrl: URL,
+  method: string | undefined,
+  upstreamProxy: UpstreamProxyConfig | null | undefined,
+): UpstreamProxyConfig | null {
+  if (!upstreamProxy) return null;
+
+  const fullUrl = targetUrl.toString();
+  const hostname = targetUrl.hostname;
+  const routes = upstreamProxy.routes;
+
+  if (routes && routes.length > 0) {
+    for (const rule of routes) {
+      if (rule.enabled === false) continue;
+      if (rule.method && (!method || !matchesMethod(rule, method))) continue;
+
+      const pattern = rule.match.trim();
+      if (!pattern) continue;
+
+      const matched = isUrlPattern(pattern)
+        ? matchUrlPattern(fullUrl, pattern)
+        : matchHostPattern(hostname, pattern);
+
+      if (matched) {
+        return materializeProxyTarget(rule.proxy, upstreamProxy);
+      }
+    }
+  }
+
+  if (!upstreamProxy.url) return null;
+  if (shouldBypassUpstream(hostname, upstreamProxy)) return null;
+  return upstreamProxy;
+}
+
+/**
+ * Returns true if `connect.ts` should MITM a non-LLM HTTPS host so `forward.ts`
+ * can inspect the exact URL path or HTTP method for `upstreamProxy.routes`.
+ */
+export function shouldMitmForUpstreamRoute(
+  hostname: string,
+  upstreamProxy: UpstreamProxyConfig | null | undefined,
+): boolean {
+  const routes = upstreamProxy?.routes;
+  if (!routes || routes.length === 0) return false;
+
+  for (const rule of routes) {
+    if (rule.enabled === false) continue;
+    const pattern = rule.match.trim();
+    if (!pattern) continue;
+
+    if (isUrlPattern(pattern)) {
+      const ruleHost = extractHostFromUrlPattern(pattern);
+      if (ruleHost && (ruleHost === '*' || matchHostPattern(hostname, ruleHost))) {
+        return rule.mitm !== false;
+      }
+      continue;
+    }
+
+    if (matchHostPattern(hostname, pattern)) {
+      if (rule.mitm === true) return true;
+      if (rule.mitm === false) return false;
+      if (rule.method) return true;
+    }
+  }
+
+  return false;
+}
+
 export function resolveAuthMode(upstreamProxy: UpstreamProxyConfig): UpstreamAuthMode {
   if (upstreamProxy.auth) return upstreamProxy.auth;
   if (upstreamProxy.username) return 'auto';
@@ -53,6 +156,9 @@ export function buildBasicAuthHeader(upstreamProxy: UpstreamProxyConfig): string
 }
 
 export function parseProxyUrl(upstreamProxy: UpstreamProxyConfig): URL {
+  if (!upstreamProxy.url) {
+    throw new Error('Upstream proxy URL is not configured');
+  }
   const parsed = new URL(upstreamProxy.url);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsupported upstream proxy protocol: ${parsed.protocol}`);

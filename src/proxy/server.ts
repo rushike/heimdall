@@ -18,7 +18,7 @@ export async function startProxyServer(
   config: ProxyConfig,
   onExchange?: (exchange: RawExchange) => void,
 ): Promise<ProxyServerInstance> {
-  const ca = ensureRootCA(config.dataDir);
+  const ca = ensureRootCA(config.dataDir, { extraCaPath: config.upstreamProxy?.caFile });
   const certManager = new CertManager(ca);
 
   const mitmServer = http.createServer((req, res) => {

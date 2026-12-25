@@ -64,17 +64,34 @@ async function main() {
     '    sys.exit(3)',
   ].join('\n');
 
-  const pyRes = spawnSync('python3', ['-c', pyScript, spn, challenge], {
-    encoding: 'utf8',
-    timeout: 10000,
-  });
+  const candidates = Array.from(
+    new Set(['python3', '/usr/bin/python3', '/usr/local/bin/python3', '/opt/homebrew/bin/python3']),
+  );
 
-  if (pyRes.status === 0 && pyRes.stdout && pyRes.stdout.trim()) {
-    process.stdout.write(pyRes.stdout.trim());
-    return;
+  const errors = [];
+  for (const pyBin of candidates) {
+    const pyRes = spawnSync(pyBin, ['-c', pyScript, spn, challenge], {
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+
+    if (pyRes.error) {
+      continue;
+    }
+    if (pyRes.status === 0 && pyRes.stdout && pyRes.stdout.trim()) {
+      process.stdout.write(pyRes.stdout.trim());
+      return;
+    }
+    const errText = (pyRes.stderr || '').trim();
+    if (errText) {
+      errors.push(`${pyBin}: ${errText}`);
+    }
   }
 
-  const detail = (pyRes.stderr || '').trim() || 'Ensure you have an active ticket (kinit) or configure upstreamProxy.tokenCommand.';
+  const detail =
+    errors.length > 0
+      ? errors.join(' | ')
+      : 'Ensure you have an active ticket (kinit) or configure upstreamProxy.tokenCommand.';
   console.error(`Kerberos token generation failed for "${spn}": ${detail}`);
   process.exit(1);
 }

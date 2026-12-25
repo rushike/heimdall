@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -30,7 +31,36 @@ function generateRsaKeyPairPem(): { privateKeyPem: string; publicKeyPem: string 
   return { privateKeyPem: privateKey, publicKeyPem: publicKey };
 }
 
-export function ensureRootCA(dataDir: string): RootCA {
+export interface EnsureRootCAOptions {
+  /** Optional corporate CA certificate or PEM bundle to merge into ca-bundle.pem */
+  extraCaPath?: string | null;
+  /** Optional (macOS only): also merge certs from SystemRootCertificates.keychain & System.keychain */
+  includeSystemKeychain?: boolean;
+}
+
+function readMacosSystemKeychainPems(): string {
+  if (process.platform !== 'darwin') return '';
+  const keychains = [
+    '/System/Library/Keychains/SystemRootCertificates.keychain',
+    '/Library/Keychains/System.keychain',
+  ];
+  const chunks: string[] = [];
+  for (const kc of keychains) {
+    if (!fs.existsSync(kc)) continue;
+    try {
+      const pem = execFileSync('security', ['find-certificate', '-a', '-p', kc], {
+        encoding: 'utf8',
+        timeout: 10000,
+      });
+      if (pem.trim()) chunks.push(pem.trim());
+    } catch {
+      // Skip unreadable keychain
+    }
+  }
+  return chunks.join('\n');
+}
+
+export function ensureRootCA(dataDir: string, options: EnsureRootCAOptions = {}): RootCA {
   fs.mkdirSync(dataDir, { recursive: true });
   const certPath = path.join(dataDir, 'ca-cert.pem');
   const keyPath = path.join(dataDir, 'ca-key.pem');
@@ -83,18 +113,39 @@ export function ensureRootCA(dataDir: string): RootCA {
     fs.writeFileSync(keyPath, keyPem, { mode: 0o600 });
   }
 
-  ensureCaBundle(bundlePath, certPem);
+  const extraParts: string[] = [];
+  if (options.includeSystemKeychain) {
+    const macPems = readMacosSystemKeychainPems();
+    if (macPems) extraParts.push(macPems);
+  }
+  if (options.extraCaPath) {
+    const resolvedExtra = path.resolve(options.extraCaPath);
+    if (!fs.existsSync(resolvedExtra)) {
+      throw new Error(`Extra CA certificate file not found: ${resolvedExtra}`);
+    }
+    extraParts.push(fs.readFileSync(resolvedExtra, 'utf8'));
+  }
+
+  ensureCaBundle(bundlePath, certPem, extraParts.length > 0 ? extraParts.join('\n') : null);
   return { certPem, keyPem, certPath, keyPath, bundlePath };
 }
 
 /**
- * Combines Node's built-in root CAs with our local Root CA so non-Node runtimes
- * (Python requests/httpx, curl, Go) using SSL_CERT_FILE / REQUESTS_CA_BUNDLE
- * still trust external non-LLM HTTPS hosts.
+ * Combines Node's built-in root CAs, an optional extra corporate CA bundle, and our
+ * local Root CA so non-Node runtimes (Python requests/httpx, curl, Go) using
+ * SSL_CERT_FILE / REQUESTS_CA_BUNDLE still trust both internal and external HTTPS hosts.
  */
-export function ensureCaBundle(bundlePath: string, caCertPem: string): void {
-  const systemCerts = tls.rootCertificates.join('\n');
-  const combined = `${systemCerts}\n${caCertPem}\n`;
+export function ensureCaBundle(
+  bundlePath: string,
+  caCertPem: string,
+  extraCaPem?: string | null,
+): void {
+  const parts = [tls.rootCertificates.join('\n')];
+  if (extraCaPem && extraCaPem.trim()) {
+    parts.push(extraCaPem.trim());
+  }
+  parts.push(caCertPem.trim());
+  const combined = `${parts.join('\n')}\n`;
   if (!fs.existsSync(bundlePath) || fs.readFileSync(bundlePath, 'utf8') !== combined) {
     fs.writeFileSync(bundlePath, combined, { mode: 0o644 });
   }
