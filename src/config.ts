@@ -169,13 +169,16 @@ export function ensureConfigFiles(configDir = getConfigDir()): EnsureConfigResul
   return { configDir, defaultPath, configPath, createdConfig };
 }
 
-function readJsonFile<T>(filePath: string): T | null {
+function readJsonFile<T>(filePath: string, warnOnError = false): T | null {
   try {
     if (fs.existsSync(filePath)) {
       return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
     }
-  } catch {
-    // Ignore malformed JSON and fall back to defaults
+  } catch (err) {
+    if (warnOnError) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[heimdall] Warning: Failed to parse JSON file ${filePath}: ${msg}`);
+    }
   }
   return null;
 }
@@ -239,7 +242,7 @@ export function loadConfig(
 
   const bundledDefaults = readJsonFile<RawConfigFile>(getBundledDefaultConfigPath()) ?? {};
   const configPath = explicitConfigPath || path.join(getConfigDir(), 'config.json');
-  const fileConfig = readJsonFile<RawConfigFile>(configPath) ?? {};
+  const fileConfig = readJsonFile<RawConfigFile>(configPath, true) ?? {};
 
   const dataDir =
     overrides.dataDir ||
@@ -336,7 +339,7 @@ export function loadConfig(
   if (overrides.rules !== undefined) {
     rules = overrides.rules;
   } else if (rulesFilePath) {
-    const loaded = readJsonFile<MockRule[]>(rulesFilePath);
+    const loaded = readJsonFile<MockRule[]>(rulesFilePath, true);
     rules = Array.isArray(loaded) ? loaded : [];
   } else {
     rules = fileConfig.rules ?? bundledDefaults.rules ?? [];

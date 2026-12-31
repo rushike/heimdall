@@ -21,7 +21,7 @@ interface ParsedRequest extends LinkableRequest {
   refs: number[];
 }
 
-const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_LINK_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 function withTrimmedRefs(row: LinkableRequest): ParsedRequest {
   const raw = parseRefs(row.request_refs);
@@ -75,11 +75,74 @@ function pickBestPrefixCandidate(curr: ParsedRequest, candidates: ParsedRequest[
   return sorted[0]!;
 }
 
+function matchAgainstHeads(
+  row: ParsedRequest,
+  heads: Iterable<ParsedRequest>,
+  windowMs: number,
+): { convId: string; isNew: boolean } | null {
+  if (!hasTokenUsage(row) || row.refs.length === 0) {
+    return null;
+  }
+
+  // Intentionally do NOT filter on `model` so switching models mid-chat stays linked.
+  const prefixMatches: ParsedRequest[] = [];
+  for (const head of heads) {
+    if (head.client_hint !== row.client_hint || head.provider !== row.provider) continue;
+    if (head.timestamp > row.timestamp) continue;
+    if (row.timestamp - head.timestamp > windowMs) continue;
+    if (head.refs.length === 0) continue;
+    if (!isPrefix(head.refs, row.refs)) continue;
+
+    if (head.refs.length === row.refs.length) {
+      if (
+        row.context_messages_count !== null &&
+        head.context_messages_count !== null &&
+        row.context_messages_count < head.context_messages_count
+      ) {
+        continue;
+      }
+      if (head.is_compacted === 0 && row.is_compacted === 1) {
+        continue;
+      }
+    }
+
+    prefixMatches.push(head);
+  }
+
+  const best = pickBestPrefixCandidate(row, prefixMatches);
+  if (best?.conv_id) {
+    return { convId: best.conv_id, isNew: false };
+  }
+  return { convId: generateUuidV7(row.timestamp), isNew: true };
+}
+
+/**
+ * Resolve a conv_id for a single newly ingested request against recent active heads.
+ * Returns null if the row has no token usage or only a single-chunk request_refs.
+ */
+export function resolveRealtimeConvId(
+  curr: LinkableRequest,
+  recentHeads: LinkableRequest[],
+  windowMs = DEFAULT_LINK_WINDOW_MS,
+): string | null {
+  const row = withTrimmedRefs(curr);
+  if (!hasTokenUsage(row) || row.refs.length === 0) {
+    return null;
+  }
+  const headsByConvId = new Map<string, ParsedRequest>();
+  for (const h of recentHeads) {
+    if (h.conv_id) {
+      headsByConvId.set(h.conv_id, withTrimmedRefs(h));
+    }
+  }
+  return matchAgainstHeads(row, headsByConvId.values(), windowMs)?.convId ?? null;
+}
+
 export function linkConversations(
   db: HeimdallDB,
   opts: LinkConversationsOptions = {},
 ): LinkConversationsResult {
-  const windowMs = opts.windowMs ?? DEFAULT_WINDOW_MS;
+  const windowMs = opts.windowMs ?? DEFAULT_LINK_WINDOW_MS;
 
   if (opts.relink && !opts.dryRun) {
     db.clearAllConvIds();
@@ -117,48 +180,20 @@ export function linkConversations(
   let skipped = 0;
 
   for (const row of rows) {
-    if (!hasTokenUsage(row) || row.refs.length === 0) {
+    const match = matchAgainstHeads(row, headsByConvId.values(), windowMs);
+    if (!match) {
       skipped += 1;
       continue;
     }
 
-    // Intentionally do NOT filter on `model` so switching models mid-chat stays linked.
-    const prefixMatches: ParsedRequest[] = [];
-    for (const head of headsByConvId.values()) {
-      if (head.client_hint !== row.client_hint || head.provider !== row.provider) continue;
-      if (head.timestamp > row.timestamp) continue;
-      if (row.timestamp - head.timestamp > windowMs) continue;
-      if (head.refs.length === 0) continue;
-      if (!isPrefix(head.refs, row.refs)) continue;
-
-      if (head.refs.length === row.refs.length) {
-        if (
-          row.context_messages_count !== null &&
-          head.context_messages_count !== null &&
-          row.context_messages_count < head.context_messages_count
-        ) {
-          continue;
-        }
-        if (head.is_compacted === 0 && row.is_compacted === 1) {
-          continue;
-        }
-      }
-
-      prefixMatches.push(head);
-    }
-
-    let assignedConvId: string | null = null;
-    const best = pickBestPrefixCandidate(row, prefixMatches);
-    if (best?.conv_id) {
-      assignedConvId = best.conv_id;
-      linkedConvs += 1;
-    } else {
-      assignedConvId = generateUuidV7(row.timestamp);
+    if (match.isNew) {
       newConvs += 1;
+    } else {
+      linkedConvs += 1;
     }
 
-    updates.push({ id: row.id, conv_id: assignedConvId });
-    headsByConvId.set(assignedConvId, { ...row, conv_id: assignedConvId });
+    updates.push({ id: row.id, conv_id: match.convId });
+    headsByConvId.set(match.convId, { ...row, conv_id: match.convId });
   }
 
   if (!opts.dryRun) {

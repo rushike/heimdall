@@ -13,6 +13,8 @@ import {
 import type { CompressionCodec } from '../storage/codec.js';
 import { DEFAULT_CDC_THRESHOLD_BYTES } from '../config.js';
 import { getEntireContext as extractEntireContext, type EntireContextResult } from '../parsers/context.js';
+import { computeTurnDelta, extractReasoningSummary, type TurnDeltaResult } from '../parsers/turns.js';
+import { DEFAULT_LINK_WINDOW_MS, resolveRealtimeConvId } from '../etl/link-convs.js';
 
 export interface SummaryRow {
   group_key: string;
@@ -55,6 +57,7 @@ export interface RawBodiesInput {
   responseBody: Buffer | string | null;
   requestTruncated?: boolean;
   responseTruncated?: boolean;
+  reasoningSummary?: string | null;
 }
 
 export interface StoredRawBodies {
@@ -95,7 +98,7 @@ const REQUEST_LIST_COLUMNS = `
   status_code, latency_ms, ttft_ms,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens,
   context_messages_count, context_chars, tools_count, max_tokens, temperature,
-  request_bytes, response_bytes, request_truncated, response_truncated,
+  request_bytes, response_bytes, request_truncated, response_truncated, reasoning_summary_chars,
   stop_reason, error_message, metadata_json
 `;
 
@@ -105,13 +108,18 @@ function toBuffer(input: Buffer | string | null | undefined): Buffer | null {
   return input.length > 0 ? Buffer.from(input, 'utf8') : null;
 }
 
+export interface InsertEventOptions {
+  /** Automatically assign conv_id via chunk-ID prefix matching when native conv_id is absent (default: true). */
+  autoLinkConv?: boolean;
+}
+
 export class HeimdallDB {
   private readonly db: SqliteDatabase;
   private readonly textStore: TextStore;
   private readonly cdcThresholdBytes: number;
   private readonly responseCdcThresholdBytes: number;
   private insertEventTransaction:
-    | ((event: TrackedEvent, bodies?: RawBodiesInput) => void)
+    | ((event: TrackedEvent, bodies?: RawBodiesInput, opts?: InsertEventOptions) => void)
     | null = null;
 
   constructor(
@@ -162,6 +170,7 @@ export class HeimdallDB {
         id, timestamp, routing_mode, client_hint, provider, host, path, method,
         model, stream, conv_id, conv_tag, prompt_text, first_prompt_text, first_prompt_hash, context_text,
         prompt_refs, first_prompt_refs, context_refs, request_refs, response_refs,
+        reasoning_summary_refs, reasoning_summary_chars,
         request_truncated, response_truncated, is_compacted,
         status_code, latency_ms, ttft_ms,
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens,
@@ -171,6 +180,7 @@ export class HeimdallDB {
         @id, @timestamp, @routing_mode, @client_hint, @provider, @host, @path, @method,
         @model, @stream, @conv_id, @conv_tag, NULL, NULL, @first_prompt_hash, NULL,
         @prompt_refs, @first_prompt_refs, NULL, @request_refs, @response_refs,
+        @reasoning_summary_refs, @reasoning_summary_chars,
         @request_truncated, @response_truncated, @is_compacted,
         @status_code, @latency_ms, @ttft_ms,
         @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @reasoning_tokens, @total_tokens,
@@ -180,7 +190,7 @@ export class HeimdallDB {
     `);
 
     this.insertEventTransaction = this.db.transaction(
-      (event: TrackedEvent, bodies?: RawBodiesInput) => {
+      (event: TrackedEvent, bodies?: RawBodiesInput, opts?: InsertEventOptions) => {
         const promptRefs = serializeRefs(this.textStore.putText(event.prompt_text, event.timestamp));
         const firstPromptRefs = serializeRefs(
           this.textStore.putText(event.first_prompt_text, event.timestamp),
@@ -199,6 +209,39 @@ export class HeimdallDB {
             cdcOpts: { thresholdBytes: this.responseCdcThresholdBytes },
           }),
         );
+        const reasoningSummary =
+          bodies?.reasoningSummary !== undefined
+            ? bodies.reasoningSummary
+            : extractReasoningSummary(event.provider, resBuf, Boolean(event.stream));
+        const reasoningSummaryRefs = serializeRefs(
+          this.textStore.putText(reasoningSummary, event.timestamp),
+        );
+        const reasoningSummaryChars = reasoningSummary ? reasoningSummary.length : null;
+
+        let resolvedConvId = event.conv_id ?? null;
+        if (!resolvedConvId && opts?.autoLinkConv !== false && requestRefs) {
+          const recentHeads = this.getRecentLinkedHeads(event.timestamp - DEFAULT_LINK_WINDOW_MS);
+          resolvedConvId = resolveRealtimeConvId(
+            {
+              id: event.id,
+              timestamp: event.timestamp,
+              client_hint: event.client_hint,
+              provider: event.provider,
+              conv_id: null,
+              first_prompt_hash: event.first_prompt_hash ?? null,
+              request_refs: requestRefs,
+              is_compacted: event.is_compacted ? 1 : 0,
+              input_tokens: event.input_tokens ?? null,
+              output_tokens: event.output_tokens ?? null,
+              cache_read_tokens: event.cache_read_tokens ?? null,
+              context_messages_count: event.context_messages_count ?? null,
+            },
+            recentHeads,
+          );
+          if (resolvedConvId) {
+            event.conv_id = resolvedConvId;
+          }
+        }
 
         insertReq.run({
           id: event.id,
@@ -211,13 +254,15 @@ export class HeimdallDB {
           method: event.method,
           model: event.model ?? null,
           stream: event.stream ? 1 : 0,
-          conv_id: event.conv_id ?? null,
+          conv_id: resolvedConvId,
           conv_tag: event.conv_tag ?? null,
           first_prompt_hash: event.first_prompt_hash ?? null,
           prompt_refs: promptRefs,
           first_prompt_refs: firstPromptRefs,
           request_refs: requestRefs,
           response_refs: responseRefs,
+          reasoning_summary_refs: reasoningSummaryRefs,
+          reasoning_summary_chars: reasoningSummaryChars,
           request_truncated: bodies?.requestTruncated ? 1 : 0,
           response_truncated: bodies?.responseTruncated ? 1 : 0,
           is_compacted: event.is_compacted ? 1 : 0,
@@ -269,6 +314,8 @@ export class HeimdallDB {
         context_refs TEXT,
         request_refs TEXT,
         response_refs TEXT,
+        reasoning_summary_refs TEXT,
+        reasoning_summary_chars INTEGER,
         request_truncated INTEGER DEFAULT 0,
         response_truncated INTEGER DEFAULT 0,
         is_compacted INTEGER DEFAULT 0,
@@ -334,6 +381,12 @@ export class HeimdallDB {
     if (!hasCol('response_refs')) {
       this.db.exec('ALTER TABLE requests ADD COLUMN response_refs TEXT');
     }
+    if (!hasCol('reasoning_summary_refs')) {
+      this.db.exec('ALTER TABLE requests ADD COLUMN reasoning_summary_refs TEXT');
+    }
+    if (!hasCol('reasoning_summary_chars')) {
+      this.db.exec('ALTER TABLE requests ADD COLUMN reasoning_summary_chars INTEGER');
+    }
     if (!hasCol('request_truncated')) {
       this.db.exec('ALTER TABLE requests ADD COLUMN request_truncated INTEGER DEFAULT 0');
     }
@@ -386,11 +439,11 @@ export class HeimdallDB {
     `);
   }
 
-  insertEvent(event: TrackedEvent, bodies?: RawBodiesInput): void {
+  insertEvent(event: TrackedEvent, bodies?: RawBodiesInput, opts?: InsertEventOptions): void {
     if (!this.insertEventTransaction) {
       throw new Error('Cannot insert events into a read-only database');
     }
-    this.insertEventTransaction(event, bodies);
+    this.insertEventTransaction(event, bodies, opts);
   }
 
   getOverallStats(sinceMs = 0): OverallStats {
@@ -526,6 +579,8 @@ export class HeimdallDB {
   ): (TrackedEvent & {
     request_body: string | null;
     response_body: string | null;
+    reasoning_summary: string | null;
+    reasoning_summary_chars: number | null;
     request_truncated: boolean;
     response_truncated: boolean;
   }) | null {
@@ -537,6 +592,8 @@ export class HeimdallDB {
           context_refs?: string | null;
           request_refs?: string | null;
           response_refs?: string | null;
+          reasoning_summary_refs?: string | null;
+          reasoning_summary_chars?: number | null;
           request_truncated?: number | null;
           response_truncated?: number | null;
         })
@@ -549,6 +606,8 @@ export class HeimdallDB {
       context_refs: _contextRefs,
       request_refs,
       response_refs,
+      reasoning_summary_refs,
+      reasoning_summary_chars,
       request_truncated,
       response_truncated,
       ...rest
@@ -556,6 +615,9 @@ export class HeimdallDB {
 
     const reqBuf = request_refs ? this.textStore.getBuffer(request_refs) : null;
     const resBuf = response_refs ? this.textStore.getBuffer(response_refs) : null;
+    const reasoningSummary = reasoning_summary_refs
+      ? this.textStore.getText(reasoning_summary_refs)
+      : null;
 
     return {
       ...rest,
@@ -565,8 +627,41 @@ export class HeimdallDB {
       context_text: null,
       request_body: reqBuf ? reqBuf.toString('utf8') : null,
       response_body: resBuf ? resBuf.toString('utf8') : null,
+      reasoning_summary: reasoningSummary,
+      reasoning_summary_chars: reasoning_summary_chars ?? (reasoningSummary ? reasoningSummary.length : null),
       request_truncated: Boolean(request_truncated),
       response_truncated: Boolean(response_truncated),
+    };
+  }
+
+  getReasoningSummary(id: string): {
+    id: string;
+    provider: string;
+    reasoning_summary: string | null;
+    chars: number;
+  } | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, provider, reasoning_summary_refs, reasoning_summary_chars
+         FROM requests WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          provider: string;
+          reasoning_summary_refs: string | null;
+          reasoning_summary_chars: number | null;
+        }
+      | undefined;
+    if (!row) return null;
+    const summary = row.reasoning_summary_refs
+      ? this.textStore.getText(row.reasoning_summary_refs)
+      : null;
+    return {
+      id: row.id,
+      provider: row.provider,
+      reasoning_summary: summary,
+      chars: row.reasoning_summary_chars ?? (summary ? summary.length : 0),
     };
   }
 
@@ -603,6 +698,72 @@ export class HeimdallDB {
 
   getEntireContext(id: string, opts?: { includeResponse?: boolean }): EntireContextResult | null {
     return extractEntireContext(this, id, opts);
+  }
+
+  getPreviousRequestCandidates(
+    id: string,
+    opts: { windowMs?: number; limit?: number } = {},
+  ): {
+    matchMode: 'conv_id' | 'prefix_fallback' | 'none';
+    candidates: Array<{
+      id: string;
+      conv_id: string | null;
+      client_hint: string;
+      provider: string;
+      timestamp: number;
+    }>;
+  } {
+    const curr = this.db
+      .prepare('SELECT id, conv_id, client_hint, provider, timestamp FROM requests WHERE id = ?')
+      .get(id) as
+      | { id: string; conv_id: string | null; client_hint: string; provider: string; timestamp: number }
+      | undefined;
+    if (!curr) return { matchMode: 'none', candidates: [] };
+
+    if (curr.conv_id) {
+      const prev = this.db
+        .prepare(
+          `SELECT id, conv_id, client_hint, provider, timestamp
+           FROM requests
+           WHERE conv_id = ? AND id < ? AND request_refs IS NOT NULL
+           ORDER BY id DESC
+           LIMIT 1`,
+        )
+        .get(curr.conv_id, curr.id) as
+        | { id: string; conv_id: string | null; client_hint: string; provider: string; timestamp: number }
+        | undefined;
+      if (prev) {
+        return { matchMode: 'conv_id', candidates: [prev] };
+      }
+    }
+
+    const windowMs = opts.windowMs ?? 2 * 60 * 60 * 1000;
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 50);
+    const sinceMs = Math.max(0, curr.timestamp - windowMs);
+    const candidates = this.db
+      .prepare(
+        `SELECT id, conv_id, client_hint, provider, timestamp
+         FROM requests
+         WHERE client_hint = ? AND provider = ? AND id < ? AND timestamp >= ? AND request_refs IS NOT NULL
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(curr.client_hint, curr.provider, curr.id, sinceMs, limit) as Array<{
+      id: string;
+      conv_id: string | null;
+      client_hint: string;
+      provider: string;
+      timestamp: number;
+    }>;
+
+    return {
+      matchMode: candidates.length > 0 ? 'prefix_fallback' : 'none',
+      candidates,
+    };
+  }
+
+  getTurnDelta(id: string, opts?: { windowMs?: number; fallbackLimit?: number }): TurnDeltaResult | null {
+    return computeTurnDelta(this, id, opts);
   }
 
   migrateLegacyText(opts: { clearLegacy?: boolean; vacuum?: boolean; dryRun?: boolean } = {}): MigrateTextResult {

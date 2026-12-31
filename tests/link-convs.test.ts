@@ -141,4 +141,64 @@ describe('linkConversations (request_refs trimmed prefix)', () => {
       db.close();
     }
   });
+
+  it('assigns conv_id in realtime on ingest and preserves native conv_id across compaction', () => {
+    const db = new HeimdallDB(':memory:');
+    try {
+      const t0 = 1_700_000_000_000;
+      const e1 = makeEvent({ id: generateUuidV7(t0 + 1000), timestamp: t0 + 1000, cache_read_tokens: 0 });
+      const e2 = makeEvent({ id: generateUuidV7(t0 + 2000), timestamp: t0 + 2000, cache_read_tokens: 0 });
+      const side = makeEvent({ id: generateUuidV7(t0 + 3000), timestamp: t0 + 3000, cache_read_tokens: 0 });
+
+      db.insertEvent(e1, {
+        requestBody: makeGeminiReq([{ role: 'user', text: 'Turn 1' }]),
+        responseBody: '{}',
+      });
+      db.insertEvent(e2, {
+        requestBody: makeGeminiReq([
+          { role: 'user', text: 'Turn 1' },
+          { role: 'model', text: 'Reply 1' },
+          { role: 'user', text: 'Turn 2' },
+        ]),
+        responseBody: '{}',
+      });
+      db.insertEvent(side, {
+        requestBody: makeGeminiReq([{ role: 'user', text: 'Different chat' }], 'other sys'),
+        responseBody: '{}',
+      });
+
+      const r1 = db.getRequestById(e1.id)!;
+      const r2 = db.getRequestById(e2.id)!;
+      const rSide = db.getRequestById(side.id)!;
+      expect(r1.conv_id).toBeTruthy();
+      expect(r2.conv_id).toBe(r1.conv_id);
+      expect(rSide.conv_id).toBeTruthy();
+      expect(rSide.conv_id).not.toBe(r1.conv_id);
+
+      // Native conv_id survives context compaction without prefix matching
+      const nativePre = makeEvent({
+        id: generateUuidV7(t0 + 4000),
+        timestamp: t0 + 4000,
+        conv_id: 'native-sess-42',
+      });
+      const nativePostCompact = makeEvent({
+        id: generateUuidV7(t0 + 5000),
+        timestamp: t0 + 5000,
+        conv_id: 'native-sess-42',
+        is_compacted: true,
+      });
+      db.insertEvent(nativePre, {
+        requestBody: makeGeminiReq([{ role: 'user', text: 'Original prompt' }]),
+        responseBody: '{}',
+      });
+      db.insertEvent(nativePostCompact, {
+        requestBody: makeGeminiReq([{ role: 'user', text: '<CONTEXT_SUMMARY>summarized</CONTEXT_SUMMARY>' }]),
+        responseBody: '{}',
+      });
+      expect(db.getRequestById(nativePre.id)?.conv_id).toBe('native-sess-42');
+      expect(db.getRequestById(nativePostCompact.id)?.conv_id).toBe('native-sess-42');
+    } finally {
+      db.close();
+    }
+  });
 });

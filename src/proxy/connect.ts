@@ -94,8 +94,10 @@ export function createConnectHandler(
         console.log(`[TUNNEL] ${host}:${port} -> ${resolvedProxy?.url ?? 'DIRECT'}`);
       }
       // Blind TCP tunnel (direct or via upstream proxy): zero TLS interception, zero inspection
+      // Strip `bypass` so an explicit `proxy: "default"` route overrides `upstreamProxy.bypass`.
+      const tunnelProxy = resolvedProxy ? { ...resolvedProxy, bypass: undefined } : null;
       try {
-        const { socket: upstream, head: upstreamHead } = await openUpstreamTunnel(host, port, resolvedProxy);
+        const { socket: upstream, head: upstreamHead } = await openUpstreamTunnel(host, port, tunnelProxy);
         if (clientSocket.destroyed) {
           upstream.destroy();
           return;
@@ -106,9 +108,13 @@ export function createConnectHandler(
           upstream.once('close', () => activeSockets.delete(upstream));
         }
 
+        let established = false;
         upstream.on('error', () => {
-          if (!clientSocket.destroyed) {
+          if (clientSocket.destroyed) return;
+          if (!established) {
             clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+          } else {
+            clientSocket.destroy();
           }
         });
 
@@ -116,6 +122,7 @@ export function createConnectHandler(
           if (!upstream.destroyed) upstream.destroy();
         });
 
+        established = true;
         clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
         if (upstreamHead.length > 0) {
           clientSocket.write(upstreamHead);
@@ -149,6 +156,11 @@ export function createConnectHandler(
         secureContext,
         ALPNProtocols: ['http/1.1'],
       });
+
+      if (activeSockets) {
+        activeSockets.add(tlsSocket);
+        tlsSocket.once('close', () => activeSockets.delete(tlsSocket));
+      }
 
       // Attach error handler BEFORE handshake completes (e.g. if client rejects CA)
       tlsSocket.on('error', (err) => {

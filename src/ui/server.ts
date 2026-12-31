@@ -98,6 +98,34 @@ function tryServeStatic(
   return true;
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function isLoopbackHost(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.toLowerCase());
+}
+
+function isAllowedHostHeader(hostHeader: string | undefined, bindHost: string): boolean {
+  if (!isLoopbackHost(bindHost)) return true;
+  if (!hostHeader) return true;
+  let hostname = hostHeader.trim().toLowerCase();
+  if (hostname.startsWith('[')) {
+    const closeIdx = hostname.indexOf(']');
+    hostname = closeIdx >= 0 ? hostname.slice(0, closeIdx + 1) : hostname;
+  } else {
+    const colonIdx = hostname.lastIndexOf(':');
+    if (colonIdx >= 0) hostname = hostname.slice(0, colonIdx);
+  }
+  return isLoopbackHost(hostname);
+}
+
+function safeDecodeURIComponent(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
 export async function startUiServer(
   config: ProxyConfig,
   db: HeimdallDB,
@@ -119,7 +147,18 @@ export async function startUiServer(
   emitter.on('tracked', onEvent);
 
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url || '/', `http://${config.host}:${config.uiPort}`);
+    if (!isAllowedHostHeader(req.headers.host, config.host)) {
+      sendJson(res, 403, { error: 'Forbidden host header' });
+      return;
+    }
+
+    let url: URL;
+    try {
+      url = new URL(req.url || '/', `http://${config.host}:${config.uiPort}`);
+    } catch {
+      sendJson(res, 400, { error: 'Invalid request URL' });
+      return;
+    }
 
     if (url.pathname === '/api/stats') {
       const sinceMs = parseSinceMs(url);
@@ -154,7 +193,11 @@ export async function startUiServer(
     if (url.pathname.startsWith('/api/requests/')) {
       const rest = url.pathname.slice('/api/requests/'.length);
       if (rest.endsWith('/context')) {
-        const id = decodeURIComponent(rest.slice(0, -'/context'.length));
+        const id = safeDecodeURIComponent(rest.slice(0, -'/context'.length));
+        if (id === null) {
+          sendJson(res, 400, { error: 'Invalid request ID encoding' });
+          return;
+        }
         const includeResponse = url.searchParams.get('includeResponse') !== '0';
         const ctx = db.getEntireContext(id, { includeResponse });
         if (!ctx) {
@@ -165,7 +208,41 @@ export async function startUiServer(
         return;
       }
 
-      const id = decodeURIComponent(rest);
+      if (rest.endsWith('/delta')) {
+        const id = safeDecodeURIComponent(rest.slice(0, -'/delta'.length));
+        if (id === null) {
+          sendJson(res, 400, { error: 'Invalid request ID encoding' });
+          return;
+        }
+        const delta = db.getTurnDelta(id);
+        if (!delta) {
+          sendJson(res, 404, { error: 'Delta unavailable (missing row or request_refs)' });
+          return;
+        }
+        sendJson(res, 200, delta);
+        return;
+      }
+
+      if (rest.endsWith('/reasoning')) {
+        const id = safeDecodeURIComponent(rest.slice(0, -'/reasoning'.length));
+        if (id === null) {
+          sendJson(res, 400, { error: 'Invalid request ID encoding' });
+          return;
+        }
+        const summary = db.getReasoningSummary(id);
+        if (!summary) {
+          sendJson(res, 404, { error: 'Not found' });
+          return;
+        }
+        sendJson(res, 200, summary);
+        return;
+      }
+
+      const id = safeDecodeURIComponent(rest);
+      if (id === null) {
+        sendJson(res, 400, { error: 'Invalid request ID encoding' });
+        return;
+      }
       const item = db.getRequestById(id);
       if (!item) {
         sendJson(res, 404, { error: 'Not found' });

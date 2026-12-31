@@ -9,6 +9,7 @@ import {
   createUpstreamHttpsAgent,
   defaultNegotiateFactory,
   getInitialProxyAuthHeader,
+  loadExtraCaOption,
   parseAuthenticateHeader,
   parseProxyUrl,
   resolveAuthMode,
@@ -165,6 +166,13 @@ function maybeDecompressBuffer(buf: Buffer, contentEncoding: string | string[] |
 }
 
 const cachedAgents = new Map<string, https.Agent>();
+
+export function clearCachedUpstreamAgents(): void {
+  for (const agent of cachedAgents.values()) {
+    agent.destroy();
+  }
+  cachedAgents.clear();
+}
 
 function getProxyAgentKey(proxy: UpstreamProxyConfig): string {
   return JSON.stringify([
@@ -413,11 +421,14 @@ export function handleHttpRequest(
     }
   };
 
-  // Plain HTTP via upstream proxy: buffer request body so 407 auth challenges can be retried cleanly
+  // Plain HTTP via upstream proxy: buffer full outbound request body separately from
+  // inspection cap so 407 auth challenges can be retried without truncating large bodies.
   if (useUpstreamForHttp && resolvedUpstream) {
     const upstreamProxy = resolvedUpstream;
+    const outboundChunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => {
       reqBytes += chunk.length;
+      outboundChunks.push(chunk);
       if (reqCollected < maxInspect) {
         const remaining = maxInspect - reqCollected;
         const slice = chunk.length <= remaining ? chunk : chunk.subarray(0, remaining);
@@ -433,7 +444,16 @@ export function handleHttpRequest(
       const proxyUrl = parseProxyUrl(upstreamProxy);
       const authMode = resolveAuthMode(upstreamProxy);
       const proxyTransport = proxyUrl.protocol === 'https:' ? https : http;
-      const bodyBuf = Buffer.concat(reqChunks);
+      const bodyBuf = Buffer.concat(outboundChunks);
+      let proxyCa: string[] | undefined;
+      if (proxyUrl.protocol === 'https:' && upstreamProxy.caFile) {
+        try {
+          proxyCa = loadExtraCaOption(upstreamProxy.caFile);
+        } catch (err) {
+          handleUpstreamError(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+      }
 
       const sendWithAuth = (
         proxyAuthHeader: string | null,
@@ -452,6 +472,7 @@ export function handleHttpRequest(
             path: targetUrl.toString(),
             method: req.method || 'GET',
             headers,
+            ...(proxyCa ? { ca: proxyCa } : {}),
           },
           (upstreamRes) => {
             if (upstreamRes.statusCode === 407 && attempt < 2) {

@@ -6,6 +6,7 @@ import {
   type TokenNormalizerRegistry,
   type TrackedEvent,
 } from './parsers/index.js';
+import { extractReasoningSummary } from './parsers/turns.js';
 import { startProxyServer, type ProxyServerInstance } from './proxy/server.js';
 import { startUiServer, type UiServerInstance } from './ui/server.js';
 
@@ -35,14 +36,26 @@ export async function startHeimdall(
   const proxy = await startProxyServer(config, (exchange) => {
     try {
       const event: TrackedEvent = registry.normalize(exchange);
+      const reasoningSummary = extractReasoningSummary(
+        event.provider,
+        exchange.responseBody,
+        Boolean(event.stream),
+      );
       const bodies = config.captureBodies
         ? {
             requestBody: exchange.requestBody,
             responseBody: exchange.responseBody,
             requestTruncated: exchange.requestTruncated,
             responseTruncated: exchange.responseTruncated,
+            reasoningSummary,
           }
-        : undefined;
+        : reasoningSummary
+          ? {
+              requestBody: null,
+              responseBody: null,
+              reasoningSummary,
+            }
+          : undefined;
       db.insertEvent(event, bodies);
       ui.emitEvent(event);
       if (config.verbose) {

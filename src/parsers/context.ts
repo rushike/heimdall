@@ -25,8 +25,11 @@ function extractGeminiAssistantFromObj(obj: Record<string, unknown>): string {
   if (!parts) return '';
   let out = '';
   for (const part of parts) {
-    if (part && typeof part === 'object' && typeof (part as Record<string, unknown>).text === 'string') {
-      out += (part as Record<string, unknown>).text as string;
+    if (!part || typeof part !== 'object') continue;
+    const p = part as Record<string, unknown>;
+    if (p.thought === true) continue;
+    if (typeof p.text === 'string') {
+      out += p.text;
     }
   }
   return out;

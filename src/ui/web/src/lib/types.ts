@@ -96,3 +96,36 @@ export interface ContextResponse {
   context_text?: string | null;
   assistant_text?: string | null;
 }
+
+export type TurnBlockKind =
+  | 'system'
+  | 'user'
+  | 'thinking'
+  | 'redacted_thinking'
+  | 'assistant_text'
+  | 'tool_call'
+  | 'tool_result'
+  | 'other';
+
+export interface TurnBlock {
+  kind: TurnBlockKind;
+  role: string;
+  hash: string;
+  label?: string;
+  text: string;
+  redacted?: boolean;
+}
+
+export interface TurnDeltaResponse {
+  request_id: string;
+  prev_request_id: string | null;
+  match_mode: 'conv_id' | 'prefix_fallback' | 'none';
+  common_prefix_blocks: number;
+  total_request_blocks: number;
+  new_request_blocks: TurnBlock[];
+  response_blocks: TurnBlock[];
+  has_new_reasoning: boolean;
+  has_response_reasoning: boolean;
+  request_truncated: boolean;
+  response_truncated: boolean;
+}

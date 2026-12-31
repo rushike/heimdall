@@ -519,9 +519,12 @@ program
   .command('run')
   .description('Run a command with HTTP_PROXY, HTTPS_PROXY, and CA env vars configured')
   .argument('<command...>', 'Command and arguments to execute (use -- before flags)')
-  .option('-p, --port <number>', 'Proxy port', '8787')
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .option('-p, --port <number>', 'Proxy port')
   .action((cmdArgs: string[], opts) => {
-    const config = loadConfig({ proxyPort: Number(opts.port) });
+    const configOptions = { configPath: opts.config ? String(opts.config) : undefined };
+    const overrides = opts.port !== undefined ? { proxyPort: Number(opts.port) } : {};
+    const config = loadConfig(overrides, configOptions);
     const ca = ensureRootCA(config.dataDir, { extraCaPath: config.upstreamProxy?.caFile });
     const proxyUrl = `http://${config.host}:${config.proxyPort}`;
     const nodeExtraCa = config.upstreamProxy?.caFile ? ca.bundlePath : ca.certPath;
@@ -557,9 +560,12 @@ program
 program
   .command('env')
   .description('Print shell exports for reverse-proxy and forward-proxy modes')
-  .option('-p, --port <number>', 'Proxy port', '8787')
+  .option('--config <path>', 'Path to config.json (default: ~/.heimdall/config.json)')
+  .option('-p, --port <number>', 'Proxy port')
   .action((opts) => {
-    const config = loadConfig({ proxyPort: Number(opts.port) });
+    const configOptions = { configPath: opts.config ? String(opts.config) : undefined };
+    const overrides = opts.port !== undefined ? { proxyPort: Number(opts.port) } : {};
+    const config = loadConfig(overrides, configOptions);
     const ca = ensureRootCA(config.dataDir, { extraCaPath: config.upstreamProxy?.caFile });
     const base = `http://${config.host}:${config.proxyPort}`;
     const noProxy = buildNoProxyValue(config);

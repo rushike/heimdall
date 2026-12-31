@@ -307,5 +307,9 @@
     onSelect={(id) => (selectedId = id)}
   />
 
-  <RequestDrawer requestId={selectedId} onClose={() => (selectedId = null)} />
+  <RequestDrawer
+    requestId={selectedId}
+    onClose={() => (selectedId = null)}
+    onSelectRequest={(id) => (selectedId = id)}
+  />
 </div>

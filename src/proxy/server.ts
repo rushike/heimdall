@@ -4,7 +4,7 @@ import type { Duplex } from 'node:stream';
 import type { ProxyConfig } from '../config.js';
 import { CertManager, ensureRootCA, type RootCA } from '../tls/ca.js';
 import { createConnectHandler } from './connect.js';
-import { handleHttpRequest, type RawExchange } from './forward.js';
+import { clearCachedUpstreamAgents, handleHttpRequest, type RawExchange } from './forward.js';
 
 export interface ProxyServerInstance {
   server: http.Server;
@@ -73,7 +73,11 @@ export async function startProxyServer(
         if (!sock.destroyed) sock.destroy();
       }
       activeSockets.clear();
+      clearCachedUpstreamAgents();
       mitmServer.closeAllConnections();
+      if (mitmServer.listening) {
+        await new Promise<void>((resolve) => mitmServer.close(() => resolve()));
+      }
       server.closeAllConnections();
       await new Promise<void>((resolve) => {
         server.close(() => resolve());

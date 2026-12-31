@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -316,12 +317,23 @@ function drainFixedBody(socket: net.Socket, initial: Buffer, contentLength: numb
   });
 }
 
+export function loadExtraCaOption(caFile?: string | null): string[] | undefined {
+  if (!caFile || !caFile.trim()) return undefined;
+  const resolved = path.resolve(caFile.trim());
+  if (!fs.existsSync(resolved)) {
+    throw new Error(`Upstream CA file not found: ${resolved}`);
+  }
+  const extraPem = fs.readFileSync(resolved, 'utf8');
+  return [...tls.rootCertificates, extraPem];
+}
+
 function runTokenCommand(
   command: string,
   args: string[],
+  options: { useShell?: boolean } = {},
 ): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { timeout: 15000, encoding: 'utf8' }, (err, stdout, stderr) => {
+    const onDone = (err: Error | null, stdout: string, stderr: string) => {
       if (err) {
         const msg = (stderr || '').trim() || err.message;
         reject(new Error(`Kerberos token wrapper failed: ${msg}`));
@@ -333,7 +345,21 @@ function runTokenCommand(
         return;
       }
       resolve(token);
-    });
+    };
+
+    if (options.useShell) {
+      if (process.platform === 'win32') {
+        execFile(command, args, { timeout: 15000, encoding: 'utf8', shell: true }, onDone);
+      } else {
+        execFile('/bin/sh', ['-c', `${command} "$1" "$2"`, '_', args[0] ?? '', args[1] ?? ''], {
+          timeout: 15000,
+          encoding: 'utf8',
+        }, onDone);
+      }
+      return;
+    }
+
+    execFile(command, args, { timeout: 15000, encoding: 'utf8' }, onDone);
   });
 }
 
@@ -346,19 +372,29 @@ export const defaultNegotiateFactory: NegotiateSessionFactory = async (
   return {
     step: (challengeBase64: string) => {
       if (tokenCommand && tokenCommand.trim()) {
-        return runTokenCommand(tokenCommand.trim(), [service, challengeBase64]);
+        const cmd = tokenCommand.trim();
+        return runTokenCommand(cmd, [service, challengeBase64], { useShell: /\s/.test(cmd) });
       }
       return runTokenCommand(process.execPath, [DEFAULT_TOKEN_SCRIPT, service, challengeBase64]);
     },
   };
 };
 
-function connectProxySocket(proxyUrl: URL): Promise<net.Socket> {
+function connectProxySocket(proxyUrl: URL, caFile?: string | null): Promise<net.Socket> {
   const port = Number(proxyUrl.port) || (proxyUrl.protocol === 'https:' ? 443 : 80);
   return new Promise((resolve, reject) => {
+    let ca: string[] | undefined;
+    if (proxyUrl.protocol === 'https:' && caFile) {
+      try {
+        ca = loadExtraCaOption(caFile);
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+    }
     const socket =
       proxyUrl.protocol === 'https:'
-        ? tls.connect({ host: proxyUrl.hostname, port, servername: proxyUrl.hostname })
+        ? tls.connect({ host: proxyUrl.hostname, port, servername: proxyUrl.hostname, ...(ca ? { ca } : {}) })
         : net.connect({ host: proxyUrl.hostname, port });
 
     const onConnect = () => {
@@ -424,7 +460,7 @@ export async function openUpstreamTunnel(
   try {
     for (let round = 0; round < MAX_AUTH_ROUNDS; round++) {
       if (!socket || socket.destroyed) {
-        socket = await connectProxySocket(proxyUrl);
+        socket = await connectProxySocket(proxyUrl, upstreamProxy.caFile);
         pendingBytes = Buffer.alloc(0);
       }
 
@@ -553,10 +589,12 @@ export function createUpstreamHttpsAgent(
         if (head.length > 0) {
           socket.unshift(head);
         }
+        const ca = loadExtraCaOption(upstreamProxy.caFile);
         const tlsSocket = tls.connect({
           socket,
           servername,
           rejectUnauthorized: options.rejectUnauthorized,
+          ...(ca ? { ca } : {}),
         });
         if (callback) {
           callback(null, tlsSocket);

@@ -5,6 +5,7 @@ import { anthropicNormalizerPlugin } from './plugins/anthropic.js';
 import { geminiNormalizerPlugin } from './plugins/gemini.js';
 import {
   detectClientHint,
+  extractConversationMeta,
   type NormalizerContext,
   type TokenNormalizerPlugin,
   type TrackedEvent,
@@ -85,6 +86,22 @@ export class TokenNormalizerRegistry {
       resMeta = {};
     }
 
+    let reqJson: Record<string, unknown> | null = null;
+    if (exchange.requestBody.length > 0) {
+      try {
+        const parsed = JSON.parse(exchange.requestBody.toString('utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          reqJson = parsed as Record<string, unknown>;
+        }
+      } catch {
+        reqJson = null;
+      }
+    }
+    const { conversation_id: nativeConvId } = extractConversationMeta(
+      exchange.requestHeaders,
+      reqJson,
+    );
+
     return {
       id: generateUuidV7(exchange.startTime),
       timestamp: exchange.startTime,
@@ -96,7 +113,7 @@ export class TokenNormalizerRegistry {
       method: exchange.method,
       model: resMeta.model ?? reqMeta.model ?? null,
       stream: isStream,
-      conv_id: null,
+      conv_id: nativeConvId,
       conv_tag: null,
       prompt_text: reqMeta.prompt_text ?? null,
       first_prompt_text: reqMeta.first_prompt_text ?? null,

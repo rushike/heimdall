@@ -1,8 +1,13 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  defaultNegotiateFactory,
+  loadExtraCaOption,
   openUpstreamTunnel,
   parseAuthenticateHeader,
   shouldBypassUpstream,
@@ -226,5 +231,30 @@ describe('upstream proxy helpers and CONNECT tunneling', () => {
         mockFactory,
       ),
     ).rejects.toThrow(/after 3 attempts/i);
+  });
+
+  it('loads extra CA PEM alongside root certificates and errors on missing file', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'heimdall-ca-'));
+    try {
+      const caPath = path.join(dir, 'corp-ca.pem');
+      const fakePem = '-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n';
+      fs.writeFileSync(caPath, fakePem, 'utf8');
+
+      expect(loadExtraCaOption(null)).toBeUndefined();
+      const loaded = loadExtraCaOption(caPath);
+      expect(Array.isArray(loaded)).toBe(true);
+      expect(loaded!.at(-1)).toBe(fakePem);
+
+      expect(() => loadExtraCaOption(path.join(dir, 'missing.pem'))).toThrow(/not found/i);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports tokenCommand containing spaces and arguments', async () => {
+    const cmd = `${process.execPath} -e "process.stdout.write(process.argv[1] + ':' + process.argv[2])"`;
+    const session = await defaultNegotiateFactory('proxy.corp.local', 'HTTP@proxy.corp.local', cmd);
+    const out = await session.step('CHALLENGE');
+    expect(out).toBe('HTTP@proxy.corp.local:CHALLENGE');
   });
 });

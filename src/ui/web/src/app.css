@@ -133,9 +133,7 @@ body {
 }
 
 .scroll-box {
-  max-height: 300px;
-  overflow: auto;
-  overscroll-behavior: contain;
+  overflow-x: auto;
   scrollbar-width: thin;
   scrollbar-color: var(--border) var(--bg);
 }

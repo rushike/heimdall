@@ -451,9 +451,9 @@ export class TextStore {
     const reqRows = this.db
       .prepare(
         `
-      SELECT id, timestamp, client_hint, model, conv_id, request_refs, response_refs, prompt_refs, first_prompt_refs
+      SELECT id, timestamp, client_hint, model, conv_id, request_refs, response_refs, prompt_refs, first_prompt_refs, reasoning_summary_refs
       FROM requests
-      WHERE request_refs IS NOT NULL OR response_refs IS NOT NULL OR prompt_refs IS NOT NULL OR first_prompt_refs IS NOT NULL
+      WHERE request_refs IS NOT NULL OR response_refs IS NOT NULL OR prompt_refs IS NOT NULL OR first_prompt_refs IS NOT NULL OR reasoning_summary_refs IS NOT NULL
       ORDER BY id DESC
     `,
       )
@@ -467,6 +467,7 @@ export class TextStore {
       response_refs: string | null;
       prompt_refs: string | null;
       first_prompt_refs: string | null;
+      reasoning_summary_refs: string | null;
     }>;
 
     const hits: SearchHit[] = [];
@@ -489,6 +490,7 @@ export class TextStore {
       checkField('first_prompt', r.first_prompt_refs);
       checkField('request', r.request_refs);
       checkField('response', r.response_refs);
+      checkField('reasoning_summary', r.reasoning_summary_refs);
 
       if (fields.length > 0) {
         hits.push({
@@ -518,7 +520,8 @@ export class TextStore {
         SELECT COUNT(*) AS c FROM requests
         WHERE timestamp < ? AND (
           request_refs IS NOT NULL OR response_refs IS NOT NULL OR
-          prompt_refs IS NOT NULL OR first_prompt_refs IS NOT NULL
+          prompt_refs IS NOT NULL OR first_prompt_refs IS NOT NULL OR
+          reasoning_summary_refs IS NOT NULL
         )
       `,
         )
@@ -531,7 +534,8 @@ export class TextStore {
             `
           UPDATE requests
           SET request_refs = NULL, response_refs = NULL,
-              prompt_refs = NULL, first_prompt_refs = NULL
+              prompt_refs = NULL, first_prompt_refs = NULL,
+              reasoning_summary_refs = NULL, reasoning_summary_chars = NULL
           WHERE timestamp < ?
         `,
           )
@@ -543,9 +547,10 @@ export class TextStore {
     const refRows = this.db
       .prepare(
         `
-      SELECT request_refs, response_refs, prompt_refs, first_prompt_refs FROM requests
+      SELECT request_refs, response_refs, prompt_refs, first_prompt_refs, reasoning_summary_refs FROM requests
       WHERE request_refs IS NOT NULL OR response_refs IS NOT NULL
          OR prompt_refs IS NOT NULL OR first_prompt_refs IS NOT NULL
+         OR reasoning_summary_refs IS NOT NULL
     `,
       )
       .all() as Array<{
@@ -553,6 +558,7 @@ export class TextStore {
       response_refs: string | null;
       prompt_refs: string | null;
       first_prompt_refs: string | null;
+      reasoning_summary_refs: string | null;
     }>;
 
     for (const r of refRows) {
@@ -560,6 +566,7 @@ export class TextStore {
       for (const id of parseRefs(r.response_refs)) reachable.add(id);
       for (const id of parseRefs(r.prompt_refs)) reachable.add(id);
       for (const id of parseRefs(r.first_prompt_refs)) reachable.add(id);
+      for (const id of parseRefs(r.reasoning_summary_refs)) reachable.add(id);
     }
 
     const allChunks = this.db
@@ -668,9 +675,10 @@ export class TextStore {
     const refRows = this.db
       .prepare(
         `
-      SELECT request_refs, response_refs, prompt_refs, first_prompt_refs FROM requests
+      SELECT request_refs, response_refs, prompt_refs, first_prompt_refs, reasoning_summary_refs FROM requests
       WHERE request_refs IS NOT NULL OR response_refs IS NOT NULL
          OR prompt_refs IS NOT NULL OR first_prompt_refs IS NOT NULL
+         OR reasoning_summary_refs IS NOT NULL
     `,
       )
       .all() as Array<{
@@ -678,12 +686,19 @@ export class TextStore {
       response_refs: string | null;
       prompt_refs: string | null;
       first_prompt_refs: string | null;
+      reasoning_summary_refs: string | null;
     }>;
 
     let totalRefs = 0;
     let manifestBytes = 0;
     for (const r of refRows) {
-      for (const s of [r.request_refs, r.response_refs, r.prompt_refs, r.first_prompt_refs]) {
+      for (const s of [
+        r.request_refs,
+        r.response_refs,
+        r.prompt_refs,
+        r.first_prompt_refs,
+        r.reasoning_summary_refs,
+      ]) {
         if (!s) continue;
         manifestBytes += Buffer.byteLength(s, 'utf8');
         totalRefs += parseRefs(s).length;

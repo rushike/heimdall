@@ -339,4 +339,28 @@ describe('TokenNormalizerRegistry & Providers', () => {
     expect(detectClientHint({ 'user-agent': 'codex-cli/0.2.0' })).toBe('codex');
     expect(detectClientHint({ 'user-agent': 'curl/8.7.1' })).toBe('curl');
   });
+
+  it('extracts native conv_id from headers or request JSON when present', () => {
+    const registry = createDefaultRegistry();
+    const fromHeader = registry.normalize(
+      makeExchange({
+        requestHeaders: { 'x-conversation-id': 'hdr-conv-123' },
+        requestBody: Buffer.from(JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] })),
+      }),
+    );
+    expect(fromHeader.conv_id).toBe('hdr-conv-123');
+
+    const fromBody = registry.normalize(
+      makeExchange({
+        requestBody: Buffer.from(
+          JSON.stringify({
+            session_id: 'body-sess-456',
+            messages: [{ role: 'user', content: '<CONTEXT_SUMMARY>compacted</CONTEXT_SUMMARY>' }],
+          }),
+        ),
+      }),
+    );
+    expect(fromBody.conv_id).toBe('body-sess-456');
+    expect(fromBody.is_compacted).toBe(true);
+  });
 });
